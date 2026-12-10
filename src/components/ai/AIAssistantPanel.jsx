@@ -1,3 +1,4 @@
+import { API_URL } from "../../config";
 import React, { useState } from 'react';
 import {
   Sparkles,
@@ -36,7 +37,7 @@ export default function AIAssistantPanel() {
     setIsLoading(true);
     setResult(null);
     try {
-      const res = await fetch('/api/ai/explain', {
+      const res = await fetch(`${API_URL}/api/ai/explain`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code: activeFile.content, language: activeFile.language })
@@ -56,7 +57,7 @@ export default function AIAssistantPanel() {
     setIsLoading(true);
     setResult(null);
     try {
-      const res = await fetch('/api/ai/generate', {
+      const res = await fetch(`${API_URL}/api/ai/generate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ prompt: promptInput, language: activeFile?.language || 'javascript' })
@@ -75,7 +76,7 @@ export default function AIAssistantPanel() {
     setIsLoading(true);
     setResult(null);
     try {
-      const res = await fetch('/api/ai/refactor', {
+      const res = await fetch(`${API_URL}/api/ai/refactor`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code: activeFile.content })
@@ -97,7 +98,7 @@ export default function AIAssistantPanel() {
     setChatHistory(prev => [...prev, { sender: 'user', text: userMsg }]);
 
     try {
-      const res = await fetch('/api/ai/chat', {
+      const res = await fetch(`${API_URL}/api/ai/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: userMsg, activeFile: activeFile?.name })

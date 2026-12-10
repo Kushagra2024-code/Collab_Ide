@@ -1,3 +1,4 @@
+import { API_URL } from "../../config";
 import React, { useEffect, useState } from 'react';
 import { X, History, GitCommit, Eye, RotateCcw, Clock, FileCode } from 'lucide-react';
 import { useWorkspace } from '../../context/WorkspaceContext';
@@ -19,7 +20,7 @@ export default function VersionHistoryModal() {
   useEffect(() => {
     if (activeModal === 'versions' && activeFile) {
       setIsLoading(true);
-      fetch(`/api/files/${activeFile.id}/versions`)
+      fetch(`${API_URL}/api/files/${activeFile.id}/versions`)
         .then(res => res.json())
         .then(data => setVersions(data))
         .catch(err => console.error(err))
@@ -43,7 +44,7 @@ export default function VersionHistoryModal() {
     if (!confirm('Are you sure you want to restore the file to this version snapshot?')) return;
 
     try {
-      const res = await fetch(`/api/files/${activeFile.id}/restore`, {
+      const res = await fetch(`${API_URL}/api/files/${activeFile.id}/restore`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

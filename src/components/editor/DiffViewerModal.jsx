@@ -1,3 +1,4 @@
+import { API_URL } from "../../config";
 import React from 'react';
 import { X, Diff, RotateCcw } from 'lucide-react';
 import { DiffEditor } from '@monaco-editor/react';
@@ -26,7 +27,7 @@ export default function DiffViewerModal() {
     if (!confirm(`Restore ${activeFile.name} to Version ${diffTarget.versionNumber}?`)) return;
 
     try {
-      const res = await fetch(`/api/files/${activeFile.id}/restore`, {
+      const res = await fetch(`${API_URL}/api/files/${activeFile.id}/restore`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

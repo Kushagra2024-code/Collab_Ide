@@ -1,3 +1,4 @@
+import { API_URL } from "../../config";
 import React, { useState } from 'react';
 import { Terminal as TerminalIcon, Play, Trash2, ChevronUp, ChevronDown, Clock } from 'lucide-react';
 import { useWorkspace } from '../../context/WorkspaceContext';
@@ -23,7 +24,7 @@ export default function TerminalPanel() {
     setLogs(prev => [...prev, `\n> Running ${activeFile.name} (${lang})...`]);
 
     try {
-      const res = await fetch('/api/execute', {
+      const res = await fetch(`${API_URL}/api/execute`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

@@ -1,3 +1,4 @@
+import { API_URL } from "../../config";
 import React, { useRef, useEffect, useState } from 'react';
 import MonacoEditor from '@monaco-editor/react';
 import { useWorkspace } from '../../context/WorkspaceContext';
@@ -33,7 +34,7 @@ export default function CodeEditor() {
 
       if (expectedLang !== activeFile.language) {
         activeFile.language = expectedLang;
-        fetch(`/api/files/${activeFile.id}`, {
+        fetch(`${API_URL}/api/files/${activeFile.id}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ content: activeFile.content, language: expectedLang })
@@ -45,7 +46,7 @@ export default function CodeEditor() {
   const handleLanguageChange = (newLang) => {
     if (!activeFile) return;
     activeFile.language = newLang;
-    fetch(`/api/files/${activeFile.id}`, {
+    fetch(`${API_URL}/api/files/${activeFile.id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ content: activeFile.content, language: newLang })

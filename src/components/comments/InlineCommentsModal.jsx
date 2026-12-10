@@ -1,3 +1,4 @@
+import { API_URL } from "../../config";
 import React, { useState, useEffect } from 'react';
 import { X, MessageSquare, Send, CheckCircle2, CornerDownRight } from 'lucide-react';
 import { useWorkspace } from '../../context/WorkspaceContext';
@@ -14,7 +15,7 @@ export default function InlineCommentsModal({ isOpen, onClose }) {
 
   useEffect(() => {
     if (isOpen && activeFile) {
-      fetch(`/api/comments/${activeFile.id}`)
+      fetch(`${API_URL}/api/comments/${activeFile.id}`)
         .then(res => res.json())
         .then(data => setComments(data))
         .catch(err => console.error(err));
@@ -28,7 +29,7 @@ export default function InlineCommentsModal({ isOpen, onClose }) {
     if (!newCommentText.trim()) return;
 
     try {
-      const res = await fetch(`/api/comments/${activeFile.id}`, {
+      const res = await fetch(`${API_URL}/api/comments/${activeFile.id}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

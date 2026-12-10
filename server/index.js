@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import express from 'express';
 import { createServer } from 'http';
 import { Server } from 'socket.io';
@@ -13,6 +14,25 @@ import { loadDb, saveDb } from './db.js';
 const app = express();
 app.use(cors());
 app.use(express.json());
+
+function hashPassword(pw) {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const hash = crypto.scryptSync(pw, salt, 64).toString("hex");
+  return salt + ":" + hash;
+}
+function verifyPassword(pw, stored) {
+  if (!stored || !stored.includes(":")) return false;
+  const [salt, key] = stored.split(":");
+  const derived = crypto.scryptSync(pw, salt, 64);
+  const keyBuf = Buffer.from(key, "hex");
+  if (keyBuf.length !== derived.length) return false;
+  return crypto.timingSafeEqual(keyBuf, derived);
+}
+function sanitizeUser(user) {
+  if (!user) return user;
+  const { passwordHash, ...safeUser } = user;
+  return safeUser;
+}
 
 const JWT_SECRET = process.env.JWT_SECRET || 'collab_ide_jwt_production_secret_key_2026';
 
@@ -96,16 +116,19 @@ app.get('/api/health', (req, res) => {
 
 app.post('/api/auth/login', (req, res) => {
   const { email, password } = req.body;
+  if (!email || !password) {
+    return res.status(400).json({ error: 'Email and password are required' });
+  }
   const user = db.users.find(u => u.email.toLowerCase() === email.toLowerCase());
 
-  if (!user) {
-    return res.status(401).json({ error: 'Invalid email or password' });
+  if (!user || (user.passwordHash && !verifyPassword(password || "", user.passwordHash))) {
+    return res.status(401).json({ error: "Invalid email or password" });
   }
 
   const token = jwt.sign({ userId: user.id, role: user.role, email: user.email }, JWT_SECRET, { expiresIn: '7d' });
   logActivity(user.id, user.name, user.role, 'USER_LOGIN', `${user.name} logged in`);
 
-  res.json({ token, user });
+  res.json({ token, user: sanitizeUser(user) });
 });
 
 app.post('/api/auth/register', (req, res) => {
@@ -132,7 +155,8 @@ app.post('/api/auth/register', (req, res) => {
     email,
     role: assignedRole,
     avatarColor,
-    initials
+    initials,
+    passwordHash: hashPassword(password)
   };
 
   db.users.push(newUser);
@@ -143,7 +167,7 @@ app.post('/api/auth/register', (req, res) => {
   logActivity(newUser.id, newUser.name, newUser.role, 'USER_REGISTERED', `Created account "${newUser.name}" (${assignedRole.toUpperCase()})`);
 
   io.emit('workspace_updated', db.workspace);
-  res.status(201).json({ token, user: newUser });
+  res.status(201).json({ token, user: sanitizeUser(newUser) });
 });
 
 app.post('/api/auth/oauth', (req, res) => {
@@ -167,25 +191,25 @@ app.post('/api/auth/oauth', (req, res) => {
   const token = jwt.sign({ userId: oauthUser.id, role: oauthUser.role, email: oauthUser.email }, JWT_SECRET, { expiresIn: '7d' });
   logActivity(oauthUser.id, oauthUser.name, oauthUser.role, 'OAUTH_LOGIN', `Authenticated via ${provider.toUpperCase()} OAuth`);
 
-  res.json({ token, user: oauthUser });
+  res.json({ token, user: sanitizeUser(oauthUser) });
 });
 
 app.get('/api/auth/me', verifyJwt, (req, res) => {
   const user = db.users.find(u => u.id === req.user.userId);
   if (!user) return res.status(404).json({ error: 'User not found' });
-  res.json({ user });
+  res.json({ user: sanitizeUser(user) });
 });
 
 // ---------------- WORKSPACE & NESTED FILE/FOLDER ENDPOINTS ---------------- //
 
 app.get('/api/users', (req, res) => {
-  res.json(db.users);
+  res.json(db.users.map(sanitizeUser));
 });
 
 app.get('/api/workspace', (req, res) => {
   const membersWithDetails = db.workspace.members.map(m => {
     const user = db.users.find(u => u.id === m.userId);
-    return { ...m, ...user };
+    return { ...m, ...sanitizeUser(user) };
   });
   res.json({ ...db.workspace, members: membersWithDetails });
 });

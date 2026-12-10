@@ -1,3 +1,4 @@
+import { API_URL, SOCKET_URL } from "../config";
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import { io } from 'socket.io-client';
 import { useAuth } from './AuthContext';
@@ -27,12 +28,12 @@ export function WorkspaceProvider({ children }) {
 
   // Fetch initial workspace data
   useEffect(() => {
-    fetch('/api/workspace')
+    fetch(`${API_URL}/api/workspace`)
       .then(res => res.json())
       .then(data => setWorkspace(data))
       .catch(err => console.error('Error fetching workspace:', err));
 
-    fetch('/api/files')
+    fetch(`${API_URL}/api/files`)
       .then(res => res.json())
       .then(data => {
         setFiles(data);
@@ -44,12 +45,12 @@ export function WorkspaceProvider({ children }) {
       })
       .catch(err => console.error('Error fetching files:', err));
 
-    fetch('/api/chat')
+    fetch(`${API_URL}/api/chat`)
       .then(res => res.json())
       .then(data => setChatMessages(data))
       .catch(err => console.error('Error fetching chat:', err));
 
-    fetch('/api/activity')
+    fetch(`${API_URL}/api/activity`)
       .then(res => res.json())
       .then(data => setActivityLogs(data))
       .catch(err => console.error('Error fetching activity:', err));
@@ -57,7 +58,7 @@ export function WorkspaceProvider({ children }) {
 
   // Initialize Socket Connection
   useEffect(() => {
-    const newSocket = io('http://localhost:5000', {
+    const newSocket = io(SOCKET_URL, {
       transports: ['websocket', 'polling']
     });
 
@@ -151,7 +152,7 @@ export function WorkspaceProvider({ children }) {
     if (!file) return;
 
     try {
-      const res = await authFetch(`/api/files/${fileId}`, {
+      const res = await authFetch(`${API_URL}/api/files/${fileId}`, {
         method: 'PUT',
         body: JSON.stringify({
           content: file.content,
@@ -170,7 +171,7 @@ export function WorkspaceProvider({ children }) {
 
   const createFile = async (name, parentId = null) => {
     try {
-      const res = await authFetch('/api/files', {
+      const res = await authFetch(`${API_URL}/api/files`, {
         method: 'POST',
         body: JSON.stringify({
           name,
@@ -191,7 +192,7 @@ export function WorkspaceProvider({ children }) {
 
   const createFolder = async (name, parentId = null) => {
     try {
-      const res = await authFetch('/api/files', {
+      const res = await authFetch(`${API_URL}/api/files`, {
         method: 'POST',
         body: JSON.stringify({
           name,
@@ -210,7 +211,7 @@ export function WorkspaceProvider({ children }) {
 
   const renameItem = async (id, newName) => {
     try {
-      const res = await authFetch(`/api/files/${id}/rename`, {
+      const res = await authFetch(`${API_URL}/api/files/${id}/rename`, {
         method: 'PUT',
         body: JSON.stringify({ newName })
       });
@@ -227,7 +228,7 @@ export function WorkspaceProvider({ children }) {
 
   const deleteItem = async (id) => {
     try {
-      const res = await authFetch(`/api/files/${id}`, {
+      const res = await authFetch(`${API_URL}/api/files/${id}`, {
         method: 'DELETE'
       });
       const data = await res.json();
@@ -246,7 +247,7 @@ export function WorkspaceProvider({ children }) {
 
   const sendChatMessage = (text, codeSnippet) => {
     if (!text.trim()) return;
-    authFetch('/api/chat', {
+    authFetch(`${API_URL}/api/chat`, {
       method: 'POST',
       body: JSON.stringify({ text, codeSnippet })
     });

@@ -1,3 +1,4 @@
+import { API_URL } from "../config";
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import { ROLES, hasPermission, ROLE_BADGES } from '../utils/rbacPermissions';
 
@@ -25,7 +26,7 @@ export function AuthProvider({ children }) {
   // Verify token on mount
   useEffect(() => {
     if (token) {
-      fetch('/api/auth/me', {
+      fetch(`${API_URL}/api/auth/me`, {
         headers: { Authorization: `Bearer ${token}` }
       })
         .then(res => res.json())

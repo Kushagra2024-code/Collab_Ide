@@ -1,3 +1,4 @@
+import { API_URL } from "../../config";
 import React, { useState } from 'react';
 import { X, Lock, Mail, User, Shield, Github, Chrome, ArrowRight, Sparkles } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
@@ -22,7 +23,7 @@ export default function AuthModal({ isOpen, onClose }) {
     setLoading(true);
 
     try {
-      const res = await fetch('/api/auth/login', {
+      const res = await fetch(`${API_URL}/api/auth/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password })
@@ -47,7 +48,7 @@ export default function AuthModal({ isOpen, onClose }) {
     setLoading(true);
 
     try {
-      const res = await fetch('/api/auth/register', {
+      const res = await fetch(`${API_URL}/api/auth/register`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, email, password, role: selectedRole })
@@ -69,7 +70,7 @@ export default function AuthModal({ isOpen, onClose }) {
   const handleOAuthLogin = async (provider) => {
     setLoading(true);
     try {
-      const res = await fetch('/api/auth/oauth', {
+      const res = await fetch(`${API_URL}/api/auth/oauth`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ provider })

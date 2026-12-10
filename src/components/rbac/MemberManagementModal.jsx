@@ -1,3 +1,4 @@
+import { API_URL } from "../../config";
 import React, { useState, useEffect } from 'react';
 import { X, Shield, Users, Check, Lock, AlertCircle } from 'lucide-react';
 import { useWorkspace } from '../../context/WorkspaceContext';
@@ -11,7 +12,7 @@ export default function MemberManagementModal() {
 
   useEffect(() => {
     if (activeModal === 'members') {
-      fetch('/api/workspace')
+      fetch(`${API_URL}/api/workspace`)
         .then(res => res.json())
         .then(data => setMembers(data.members || []))
         .catch(err => console.error(err));
@@ -22,7 +23,7 @@ export default function MemberManagementModal() {
 
   const handleRoleChange = async (userId, newRole) => {
     try {
-      const res = await authFetch(`/api/workspace/members/${userId}/role`, {
+      const res = await authFetch(`${API_URL}/api/workspace/members/${userId}/role`, {
         method: 'PUT',
         body: JSON.stringify({ newRole })
       });
