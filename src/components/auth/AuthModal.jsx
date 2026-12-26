@@ -10,6 +10,13 @@ export default function AuthModal({ isOpen, onClose }) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
+  const [inviteCode, setInviteCode] = useState(() => {
+    try {
+      return sessionStorage.getItem('pending_invite_code') || '';
+    } catch {
+      return '';
+    }
+  });
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(false);
 
@@ -47,13 +54,18 @@ export default function AuthModal({ isOpen, onClose }) {
     setLoading(true);
 
     try {
+      const payload = { name, email, password };
+      if (inviteCode.trim()) payload.inviteCode = inviteCode.trim();
       const res = await fetch(`${API_URL}/api/auth/register`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, email, password })
+        body: JSON.stringify(payload)
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.token && data.user) {
+        if (inviteCode.trim()) {
+          try { sessionStorage.removeItem('pending_invite_code'); } catch {}
+        }
         loginSuccess(data.user, data.token);
         setPassword('');
         onClose();
@@ -234,6 +246,20 @@ export default function AuthModal({ isOpen, onClose }) {
                 <p className="text-[10px] text-gray-500 mt-1">
                   Must be at least 8 characters and include both letters and numbers. New accounts start as Viewer (first account becomes Owner).
                 </p>
+              </div>
+
+              <div>
+                <label className="block text-xs text-gray-400 mb-1 font-medium">
+                  Workspace Invite Code <span className="text-gray-500 font-normal">(optional for first account)</span>
+                </label>
+                <input
+                  type="text"
+                  maxLength={64}
+                  value={inviteCode}
+                  onChange={(e) => setInviteCode(e.target.value)}
+                  placeholder="COLLAB-XXXXXXXXXXXX"
+                  className="w-full px-3 py-2 bg-dark-900 border border-gray-700 rounded-xl text-xs text-white font-mono uppercase tracking-wider focus:outline-none focus:border-brand-500"
+                />
               </div>
 
               <button

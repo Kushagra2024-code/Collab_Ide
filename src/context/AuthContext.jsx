@@ -9,6 +9,7 @@ const GUEST_USER = {
   name: 'Guest Developer',
   email: 'guest@collabide.dev',
   role: ROLES.VIEWER,
+  isMember: false,
   avatarColor: '#9CA3AF',
   initials: 'GD'
 };
@@ -28,12 +29,16 @@ export function AuthProvider({ children }) {
   const [currentUser, setCurrentUser] = useState(() => (
     localStorage.getItem('collab_token') ? readStoredUser() : GUEST_USER
   ));
+  const [isMember, setIsMember] = useState(() => (
+    localStorage.getItem('collab_token') ? Boolean(readStoredUser()?.isMember) : false
+  ));
   const [isAuthChecking, setIsAuthChecking] = useState(() => Boolean(localStorage.getItem('collab_token')));
   const [authError, setAuthError] = useState(null);
 
   const clearSession = useCallback(() => {
     setCurrentUser(GUEST_USER);
     setToken(null);
+    setIsMember(false);
     localStorage.removeItem('collab_user');
     localStorage.removeItem('collab_token');
   }, []);
@@ -58,6 +63,7 @@ export function AuthProvider({ children }) {
   useEffect(() => {
     if (!token) {
       setIsAuthChecking(false);
+      setIsMember(false);
       return;
     }
 
@@ -77,15 +83,17 @@ export function AuthProvider({ children }) {
       .then((data) => {
         if (cancelled) return;
         if (data.user) {
-          setCurrentUser(data.user);
-          localStorage.setItem('collab_user', JSON.stringify(data.user));
+          const memberFlag = Boolean(data.user.isMember);
+          const normalizedUser = { ...data.user, isMember: memberFlag };
+          setCurrentUser(normalizedUser);
+          setIsMember(memberFlag);
+          localStorage.setItem('collab_user', JSON.stringify(normalizedUser));
         } else {
           clearSession();
         }
       })
       .catch((err) => {
         if (cancelled) return;
-        // Clear stale local state rather than keeping unverified privileges active
         clearSession();
         setAuthError(err.message || 'Unable to verify session');
       })
@@ -99,12 +107,24 @@ export function AuthProvider({ children }) {
   }, [token, clearSession]);
 
   const loginSuccess = useCallback((user, jwtToken) => {
-    setCurrentUser(user);
+    const memberFlag = Boolean(user?.isMember);
+    const normalizedUser = { ...user, isMember: memberFlag };
+    setCurrentUser(normalizedUser);
     setToken(jwtToken);
+    setIsMember(memberFlag);
     setAuthError(null);
     setIsAuthChecking(false);
-    localStorage.setItem('collab_user', JSON.stringify(user));
+    localStorage.setItem('collab_user', JSON.stringify(normalizedUser));
     localStorage.setItem('collab_token', jwtToken);
+  }, []);
+
+  const markMemberStatus = useCallback((memberFlag) => {
+    setIsMember(Boolean(memberFlag));
+    setCurrentUser((prev) => {
+      const updated = { ...prev, isMember: Boolean(memberFlag) };
+      localStorage.setItem('collab_user', JSON.stringify(updated));
+      return updated;
+    });
   }, []);
 
   const updateCurrentUserRole = useCallback((newRole) => {
@@ -117,9 +137,9 @@ export function AuthProvider({ children }) {
   }, []);
 
   const can = useCallback((permission) => {
-    if (!token) return false;
+    if (!token || !isMember) return false;
     return hasPermission(currentUser.role, permission);
-  }, [token, currentUser.role]);
+  }, [token, isMember, currentUser.role]);
 
   const authFetch = useCallback((url, options = {}) => {
     const headers = {
@@ -136,11 +156,13 @@ export function AuthProvider({ children }) {
     <AuthContext.Provider value={{
       currentUser,
       token,
+      isMember,
       isAuthChecking,
       authError,
       loginSuccess,
       logout,
       clearSession,
+      markMemberStatus,
       updateCurrentUserRole,
       can,
       authFetch,

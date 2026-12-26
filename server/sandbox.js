@@ -3,8 +3,11 @@ import crypto from 'crypto';
 
 const DEFAULT_TIMEOUT_MS = Number(process.env.SANDBOX_TIMEOUT_MS) || 10_000;
 const MAX_OUTPUT_BYTES = 64 * 1024;
-const PYTHON_IMAGE = process.env.SANDBOX_PYTHON_IMAGE || process.env.SANDBOX_IMAGE || 'python:3.13-alpine';
+const MAX_CONCURRENT_EXECUTIONS = Number(process.env.SANDBOX_MAX_CONCURRENT) || 4;
+const PYTHON_IMAGE = process.env.SANDBOX_PYTHON_IMAGE || 'python:3.13-alpine';
 const NODE_IMAGE = process.env.SANDBOX_NODE_IMAGE || 'node:22-alpine';
+
+let activeExecutions = 0;
 
 const SUPPORTED_RUNTIMES = {
   python: {
@@ -21,6 +24,10 @@ const SUPPORTED_RUNTIMES = {
 
 export function getSupportedLanguages() {
   return Object.keys(SUPPORTED_RUNTIMES);
+}
+
+export function getActiveExecutions() {
+  return activeExecutions;
 }
 
 function isDockerEnabled() {
@@ -64,6 +71,21 @@ export function runInSandbox({ code, language }) {
       });
     }
 
+    if (activeExecutions >= MAX_CONCURRENT_EXECUTIONS) {
+      return resolve({
+        status: 503,
+        logs: [
+          `${runtime.label}`,
+          `----------------------------------------`,
+          `[stderr]: Sandbox is busy (${activeExecutions}/${MAX_CONCURRENT_EXECUTIONS} concurrent executions active). Please retry shortly.`
+        ],
+        error: 'Sandbox concurrency limit reached',
+        durationMs: Date.now() - startTime
+      });
+    }
+
+    activeExecutions += 1;
+
     const containerName = `collab-exec-${crypto.randomUUID()}`;
     const args = [
       'run',
@@ -95,6 +117,7 @@ export function runInSandbox({ code, language }) {
     const finish = (payload) => {
       if (settled) return;
       settled = true;
+      activeExecutions = Math.max(0, activeExecutions - 1);
       clearTimeout(timer);
       resolve(payload);
     };

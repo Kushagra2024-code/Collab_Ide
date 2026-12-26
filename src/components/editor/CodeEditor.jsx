@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useRef, useState, useEffect } from 'react';
 import MonacoEditor from '@monaco-editor/react';
 import { useWorkspace } from '../../context/WorkspaceContext';
 import { useAuth } from '../../context/AuthContext';
@@ -16,7 +16,22 @@ export default function CodeEditor() {
 
   const { can, currentUser } = useAuth();
   const editorRef = useRef(null);
+  const cursorListenerRef = useRef(null);
+  const broadcastCursorRef = useRef(broadcastCursor);
   const [editorTheme, setEditorTheme] = useState('vs-dark');
+
+  useEffect(() => {
+    broadcastCursorRef.current = broadcastCursor;
+  }, [broadcastCursor]);
+
+  useEffect(() => {
+    return () => {
+      if (cursorListenerRef.current) {
+        cursorListenerRef.current.dispose();
+        cursorListenerRef.current = null;
+      }
+    };
+  }, []);
 
   const isReadOnly = !can(PERMISSIONS.EDIT_CODE);
 
@@ -28,8 +43,11 @@ export default function CodeEditor() {
   const handleEditorDidMount = (editor, monaco) => {
     editorRef.current = editor;
 
-    editor.onDidChangeCursorPosition((e) => {
-      broadcastCursor({
+    if (cursorListenerRef.current) {
+      cursorListenerRef.current.dispose();
+    }
+    cursorListenerRef.current = editor.onDidChangeCursorPosition((e) => {
+      broadcastCursorRef.current({
         line: e.position.lineNumber,
         column: e.position.column
       });

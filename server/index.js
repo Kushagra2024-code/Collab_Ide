@@ -5,7 +5,7 @@ import { createServer } from 'http';
 import { Server } from 'socket.io';
 import cors from 'cors';
 import helmet from 'helmet';
-import { rateLimit } from 'express-rate-limit';
+import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
 import jwt from 'jsonwebtoken';
 import fs from 'fs';
 import path from 'path';
@@ -68,7 +68,17 @@ const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 app.use(helmet({
-  contentSecurityPolicy: false,
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'", 'https://cdn.jsdelivr.net'],
+      styleSrc: ["'self'", "'unsafe-inline'", 'https://cdn.jsdelivr.net', 'https://fonts.googleapis.com'],
+      fontSrc: ["'self'", 'https://cdn.jsdelivr.net', 'https://fonts.gstatic.com', 'data:'],
+      imgSrc: ["'self'", 'data:', 'blob:'],
+      workerSrc: ["'self'", 'blob:'],
+      connectSrc: ["'self'", 'ws:', 'wss:', ...ALLOWED_ORIGINS, 'https://cdn.jsdelivr.net']
+    }
+  },
   crossOriginEmbedderPolicy: false
 }));
 app.use(cors({
@@ -96,9 +106,12 @@ const authLimiter = rateLimit({
   message: { error: 'Too many authentication attempts. Please try again later.' }
 });
 
+const userOrIpKey = (req) => (req.authUser?.id ? `user:${req.authUser.id}` : ipKeyGenerator(req.ip));
+
 const executeLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 20,
+  keyGenerator: userOrIpKey,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Execution rate limit exceeded. Please wait before running again.' }
@@ -107,6 +120,7 @@ const executeLimiter = rateLimit({
 const aiLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 20,
+  keyGenerator: userOrIpKey,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'AI request rate limit exceeded. Please wait a moment.' }
@@ -396,13 +410,16 @@ app.post('/api/auth/login', authLimiter, validate(loginSchema), (req, res) => {
   }
 
   const token = signAccessToken(user);
-  logActivity(user.id, user.name, user.role, 'USER_LOGIN', `${user.name} logged in`);
+  const member = isWorkspaceMember(user.id);
+  if (member) {
+    logActivity(user.id, user.name, user.role, 'USER_LOGIN', `${user.name} logged in`);
+  }
 
-  res.json({ token, user: sanitizeUser(user) });
+  res.json({ token, user: { ...sanitizeUser(user), isMember: member } });
 });
 
 app.post('/api/auth/register', authLimiter, validate(registerSchema), (req, res) => {
-  const { name, email, password } = req.validatedBody;
+  const { name, email, password, inviteCode } = req.validatedBody;
 
   if (db.users.some((u) => u.email.toLowerCase() === email.toLowerCase())) {
     return res.status(409).json({ error: 'An account with this email already exists' });
@@ -411,6 +428,18 @@ app.post('/api/auth/register', authLimiter, validate(registerSchema), (req, res)
   // Never trust client-supplied roles. First user becomes owner; all subsequent users start as least-privilege viewer.
   const isFirstUser = db.users.length === 0;
   const assignedRole = isFirstUser ? 'owner' : 'viewer';
+
+  let shouldJoinWorkspace = isFirstUser;
+  if (!isFirstUser && inviteCode) {
+    const validInvite = timingSafeStringEqual(
+      inviteCode.toUpperCase(),
+      String(db.workspace.inviteCode || '').toUpperCase()
+    );
+    if (!validInvite) {
+      return res.status(400).json({ error: 'Invalid workspace invite code' });
+    }
+    shouldJoinWorkspace = true;
+  }
 
   const initials = name
     .split(/\s+/)
@@ -435,14 +464,18 @@ app.post('/api/auth/register', authLimiter, validate(registerSchema), (req, res)
   };
 
   db.users.push(newUser);
-  db.workspace.members.push({ userId: newUser.id, role: newUser.role, joinedAt: new Date().toISOString() });
+  if (shouldJoinWorkspace) {
+    db.workspace.members.push({ userId: newUser.id, role: newUser.role, joinedAt: new Date().toISOString() });
+  }
   persist();
 
   const token = signAccessToken(newUser);
-  logActivity(newUser.id, newUser.name, newUser.role, 'USER_REGISTERED', `Created account "${newUser.name}" (${assignedRole.toUpperCase()})`);
+  if (shouldJoinWorkspace) {
+    logActivity(newUser.id, newUser.name, newUser.role, 'USER_REGISTERED', `Created account "${newUser.name}" (${assignedRole.toUpperCase()})`);
+    broadcastWorkspaceUpdate();
+  }
 
-  broadcastWorkspaceUpdate();
-  res.status(201).json({ token, user: sanitizeUser(newUser) });
+  res.status(201).json({ token, user: { ...sanitizeUser(newUser), isMember: shouldJoinWorkspace } });
 });
 
 app.post('/api/auth/logout', verifyJwt, (req, res) => {
@@ -461,7 +494,7 @@ app.post('/api/auth/oauth', authLimiter, (req, res) => {
 });
 
 app.get('/api/auth/me', verifyJwt, (req, res) => {
-  res.json({ user: sanitizeUser(req.authUser) });
+  res.json({ user: { ...sanitizeUser(req.authUser), isMember: isWorkspaceMember(req.authUser.id) } });
 });
 
 // ---------------- WORKSPACE & MEMBER MANAGEMENT ENDPOINTS ---------------- //
@@ -491,7 +524,7 @@ app.post('/api/workspace/join', verifyJwt, validate(joinWorkspaceSchema), (req, 
   }
 
   const canSeeInvite = hasPermission(user.role, PERMISSIONS.MANAGE_MEMBERS);
-  return res.json({ success: true, workspace: serializeWorkspace({ includeInviteCode: canSeeInvite }) });
+  return res.json({ success: true, isMember: true, workspace: serializeWorkspace({ includeInviteCode: canSeeInvite }) });
 });
 
 app.post(

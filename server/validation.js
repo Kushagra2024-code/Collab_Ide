@@ -97,7 +97,8 @@ export const registerSchema = z.object({
     .min(8, 'Password must be at least 8 characters')
     .max(128, 'Password must be 128 characters or fewer')
     .regex(/[A-Za-z]/, 'Password must contain at least one letter')
-    .regex(/[0-9]/, 'Password must contain at least one number')
+    .regex(/[0-9]/, 'Password must contain at least one number'),
+  inviteCode: z.string().trim().max(64).optional()
 });
 
 export const joinWorkspaceSchema = z.object({

@@ -7,7 +7,7 @@ import { PERMISSIONS } from '../utils/rbacPermissions';
 const WorkspaceContext = createContext();
 
 export function WorkspaceProvider({ children }) {
-  const { currentUser, token, authFetch, can, updateCurrentUserRole, clearSession } = useAuth();
+  const { currentUser, token, isMember, authFetch, can, markMemberStatus, updateCurrentUserRole, clearSession } = useAuth();
 
   const [socket, setSocket] = useState(null);
   const [workspace, setWorkspace] = useState(null);
@@ -41,36 +41,48 @@ export function WorkspaceProvider({ children }) {
     }
   }, []);
 
+  const joinWorkspace = useCallback(async (inviteCode) => {
+    const trimmed = (inviteCode || '').trim();
+    if (!trimmed) {
+      return { ok: false, error: 'Invite code is required.' };
+    }
+    try {
+      const res = await authFetch(`${API_URL}/api/workspace/join`, {
+        method: 'POST',
+        body: JSON.stringify({ inviteCode: trimmed })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        if (data.workspace) setWorkspace(data.workspace);
+        markMemberStatus(true);
+        setWorkspaceNotice({ type: 'success', text: 'Joined workspace via invite code.' });
+        const cleanUrl = `${window.location.pathname}${window.location.hash}`;
+        window.history.replaceState({}, '', cleanUrl);
+        return { ok: true };
+      }
+      return { ok: false, error: data.error || 'Invite code is invalid or expired.' };
+    } catch {
+      return { ok: false, error: 'Could not reach server to join workspace.' };
+    }
+  }, [authFetch, markMemberStatus]);
+
   // Process pending invite code after authenticating
   useEffect(() => {
-    if (!token) return;
+    if (!token || isMember) return;
     const pendingInvite = sessionStorage.getItem('pending_invite_code');
     if (!pendingInvite) return;
 
     sessionStorage.removeItem('pending_invite_code');
-    authFetch(`${API_URL}/api/workspace/join`, {
-      method: 'POST',
-      body: JSON.stringify({ inviteCode: pendingInvite })
-    })
-      .then(async (res) => {
-        const data = await res.json().catch(() => ({}));
-        if (res.ok) {
-          if (data.workspace) setWorkspace(data.workspace);
-          setWorkspaceNotice({ type: 'success', text: 'Joined workspace via invite link.' });
-          const cleanUrl = `${window.location.pathname}${window.location.hash}`;
-          window.history.replaceState({}, '', cleanUrl);
-        } else {
-          setWorkspaceNotice({ type: 'error', text: data.error || 'Invite link is invalid or expired.' });
-        }
-      })
-      .catch(() => {
-        setWorkspaceNotice({ type: 'error', text: 'Could not process workspace invite link.' });
-      });
-  }, [token, authFetch]);
+    joinWorkspace(pendingInvite).then((res) => {
+      if (!res.ok) {
+        setWorkspaceNotice({ type: 'error', text: res.error });
+      }
+    });
+  }, [token, isMember, joinWorkspace]);
 
-  // Fetch initial workspace data only when authenticated
+  // Fetch initial workspace data only when authenticated AND a workspace member
   useEffect(() => {
-    if (!token) {
+    if (!token || !isMember) {
       setWorkspace(null);
       setFiles([]);
       setActiveFileId(null);
@@ -88,6 +100,10 @@ export function WorkspaceProvider({ children }) {
       const res = await authFetch(url);
       if (res.status === 401) {
         clearSession();
+        return null;
+      }
+      if (res.status === 403) {
+        markMemberStatus(false);
         return null;
       }
       if (!res.ok) {
@@ -121,11 +137,11 @@ export function WorkspaceProvider({ children }) {
     return () => {
       cancelled = true;
     };
-  }, [token, authFetch, clearSession]);
+  }, [token, isMember, authFetch, clearSession, markMemberStatus]);
 
-  // Initialize Authenticated Socket Connection
+  // Initialize Authenticated Socket Connection (members only)
   useEffect(() => {
-    if (!token) {
+    if (!token || !isMember) {
       setSocket(null);
       return;
     }
@@ -466,7 +482,8 @@ export function WorkspaceProvider({ children }) {
       renameItem,
       deleteItem,
       sendChatMessage,
-      broadcastCursor
+      broadcastCursor,
+      joinWorkspace
     }}>
       {children}
     </WorkspaceContext.Provider>

@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Lock, LogIn, X } from 'lucide-react';
+import { Lock, LogIn, KeyRound, X } from 'lucide-react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { WorkspaceProvider, useWorkspace } from './context/WorkspaceContext';
 
@@ -22,13 +22,16 @@ import QuickSearchModal from './components/search/QuickSearchModal';
 import InviteModal from './components/invite/InviteModal';
 
 function WorkspaceShell() {
-  const { token, isAuthChecking, authError } = useAuth();
-  const { workspaceNotice, setWorkspaceNotice } = useWorkspace();
+  const { token, isMember, isAuthChecking, authError } = useAuth();
+  const { workspaceNotice, setWorkspaceNotice, joinWorkspace } = useWorkspace();
 
   const [isAuthOpen, setIsAuthOpen] = useState(false);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [isInviteOpen, setIsInviteOpen] = useState(false);
   const [isCommentsOpen, setIsCommentsOpen] = useState(false);
+  const [inviteInput, setInviteInput] = useState('');
+  const [inviteError, setInviteError] = useState(null);
+  const [joining, setJoining] = useState(false);
 
   // Auto-clear workspace toast notices
   useEffect(() => {
@@ -42,12 +45,25 @@ function WorkspaceShell() {
     const handleKeyDown = (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        if (token) setIsSearchOpen((prev) => !prev);
+        if (token && isMember) setIsSearchOpen((prev) => !prev);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [token]);
+  }, [token, isMember]);
+
+  const handleJoinSubmit = async (e) => {
+    e.preventDefault();
+    setInviteError(null);
+    setJoining(true);
+    const result = await joinWorkspace(inviteInput);
+    setJoining(false);
+    if (result.ok) {
+      setInviteInput('');
+    } else {
+      setInviteError(result.error);
+    }
+  };
 
   return (
     <div className="h-screen w-screen flex flex-col bg-dark-900 text-gray-100 font-sans overflow-hidden">
@@ -108,6 +124,44 @@ function WorkspaceShell() {
             </button>
           </div>
         </div>
+      ) : !isMember ? (
+        <div className="flex-1 flex items-center justify-center p-6 bg-dark-900">
+          <div className="max-w-md w-full bg-dark-800 border border-gray-700 rounded-2xl p-6 space-y-4 shadow-2xl">
+            <div className="text-center space-y-2">
+              <div className="w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-500/30 mx-auto flex items-center justify-center text-amber-400">
+                <KeyRound className="w-6 h-6" />
+              </div>
+              <h2 className="text-lg font-bold text-white">Workspace Invite Required</h2>
+              <p className="text-xs text-gray-400 leading-relaxed">
+                Your account is signed in, but you have not joined this private workspace yet. Enter an invite code from an Owner or Admin to continue.
+              </p>
+            </div>
+
+            {inviteError && (
+              <div className="p-2.5 rounded-lg bg-red-500/10 border border-red-500/20 text-xs text-red-300">
+                {inviteError}
+              </div>
+            )}
+
+            <form onSubmit={handleJoinSubmit} className="space-y-3">
+              <input
+                type="text"
+                required
+                value={inviteInput}
+                onChange={(e) => setInviteInput(e.target.value)}
+                placeholder="COLLAB-XXXXXXXXXXXX"
+                className="w-full px-3 py-2.5 bg-dark-900 border border-gray-700 rounded-xl text-xs text-white font-mono uppercase tracking-wider focus:outline-none focus:border-brand-500"
+              />
+              <button
+                type="submit"
+                disabled={joining || !inviteInput.trim()}
+                className="w-full py-2.5 bg-brand-600 hover:bg-brand-500 text-white rounded-xl text-xs font-bold transition-colors disabled:opacity-60"
+              >
+                {joining ? 'Joining Workspace...' : 'Join Workspace'}
+              </button>
+            </form>
+          </div>
+        </div>
       ) : (
         <div className="flex-1 flex overflow-hidden relative">
           {/* Left Sidebar */}
@@ -129,7 +183,7 @@ function WorkspaceShell() {
       )}
 
       {/* Modals */}
-      {token && (
+      {token && isMember && (
         <>
           <MemberManagementModal />
           <ActivityLogModal />
