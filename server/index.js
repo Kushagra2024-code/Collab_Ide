@@ -121,6 +121,16 @@ app.use(cors({
   allowedHeaders: ['Content-Type', 'Authorization'],
   credentials: true
 }));
+// Defense-in-depth CSRF protection: reject mutating requests with disallowed Origin
+app.use((req, res, next) => {
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+    const origin = req.headers.origin;
+    if (origin && !ALLOWED_ORIGINS.includes(origin)) {
+      return res.status(403).json({ error: 'Forbidden: Disallowed request origin' });
+    }
+  }
+  next();
+});
 app.use(express.json({ limit: '1mb' }));
 
 // Rate limiters
@@ -283,9 +293,20 @@ const io = new Server(server, {
   maxHttpBufferSize: 1e6
 });
 
-// Optional Redis clients for multi-node Socket.io scaling
+// Optional Redis clients for multi-node Socket.io scaling + Yjs CRDT fan-out
+const INSTANCE_ID = crypto.randomUUID();
+const YJS_REDIS_CHANNEL = 'collab:yjs:sync';
+const MAX_AWARENESS_BYTES = 16 * 1024;
 let redisPubClient = null;
 let redisSubClient = null;
+let redisYjsSubClient = null;
+
+function publishYjsReplicaEvent(payload) {
+  if (!redisPubClient?.isOpen) return;
+  redisPubClient
+    .publish(YJS_REDIS_CHANNEL, JSON.stringify({ instanceId: INSTANCE_ID, ...payload }))
+    .catch((err) => logger.error({ err }, 'Failed to publish Yjs replica sync event'));
+}
 
 async function setupRedisAdapter() {
   const redisUrl = process.env.REDIS_URL;
@@ -293,16 +314,34 @@ async function setupRedisAdapter() {
   try {
     redisPubClient = createClient({ url: redisUrl });
     redisSubClient = redisPubClient.duplicate();
+    redisYjsSubClient = redisPubClient.duplicate();
     redisPubClient.on('error', (err) => logger.error({ err }, 'Redis pub client error'));
     redisSubClient.on('error', (err) => logger.error({ err }, 'Redis sub client error'));
-    await Promise.all([redisPubClient.connect(), redisSubClient.connect()]);
+    redisYjsSubClient.on('error', (err) => logger.error({ err }, 'Redis Yjs sub client error'));
+    await Promise.all([redisPubClient.connect(), redisSubClient.connect(), redisYjsSubClient.connect()]);
     io.adapter(createAdapter(redisPubClient, redisSubClient));
-    logger.info('Socket.io Redis adapter enabled');
+
+    await redisYjsSubClient.subscribe(YJS_REDIS_CHANNEL, (message) => {
+      try {
+        const msg = JSON.parse(message);
+        if (!msg || msg.instanceId === INSTANCE_ID) return;
+        if (msg.type === 'update' && typeof msg.fileId === 'string' && typeof msg.update === 'string') {
+          yjsManager.applyReplicaUpdate(msg.fileId, Buffer.from(msg.update, 'base64'));
+        } else if (msg.type === 'destroy' && typeof msg.fileId === 'string') {
+          yjsManager.destroyDoc(msg.fileId);
+        }
+      } catch (err) {
+        logger.warn({ err }, 'Failed to handle Redis Yjs sync message');
+      }
+    });
+
+    logger.info('Socket.io Redis adapter and Yjs fan-out enabled');
     return true;
   } catch (err) {
     logger.error({ err }, 'Failed to connect Redis adapter; running single-node adapter');
     redisPubClient = null;
     redisSubClient = null;
+    redisYjsSubClient = null;
     return false;
   }
 }
@@ -386,13 +425,8 @@ function requirePermission(permission, errorMessage) {
 }
 
 function disconnectUserSockets(userId, reason = 'removed') {
-  for (const [socketId, socket] of io.sockets.sockets.entries()) {
-    if (socket.data?.userId === userId) {
-      socket.emit('member_removed', { userId, reason });
-      socket.disconnect(true);
-      activeSockets.delete(socketId);
-    }
-  }
+  io.in(`user:${userId}`).emit('member_removed', { userId, reason });
+  io.in(`user:${userId}`).disconnectSockets(true);
 }
 
 // ---------------- HEALTH & READINESS ---------------- //
@@ -889,6 +923,7 @@ app.delete(
 
     for (const delId of result.deletedIds) {
       yjsManager.destroyDoc(delId);
+      publishYjsReplicaEvent({ type: 'destroy', fileId: delId });
     }
 
     await logActivity(user.id, user.name, user.role, 'ITEM_DELETED', `Deleted ${result.target.name} (${result.deletedIds.length} items)`);
@@ -1234,9 +1269,26 @@ io.use(async (socket, next) => {
 
 io.on('connection', (socket) => {
   const roomId = socket.data.workspaceId;
+  socket.join(`user:${socket.data.userId}`);
   const getSocketUser = () => store.findUserById(socket.data.userId);
 
-  socket.on('join_workspace', async () => {
+  const safeSocket = (eventName, handler) => {
+    socket.on(eventName, (...args) => {
+      Promise.resolve(handler(...args)).catch((err) => {
+        logger.error({ err, eventName, userId: socket.data?.userId, socketId: socket.id }, 'WebSocket handler error');
+        socket.emit('error_event', { error: 'An internal error occurred while processing that event.' });
+      });
+    });
+  };
+
+  const getByteLength = (payload) => {
+    if (payload instanceof Uint8Array || Buffer.isBuffer(payload)) return payload.byteLength;
+    if (ArrayBuffer.isView(payload)) return payload.byteLength;
+    if (payload instanceof ArrayBuffer) return payload.byteLength;
+    return -1;
+  };
+
+  safeSocket('join_workspace', async () => {
     const user = await getSocketUser();
     if (!user || !(await store.isWorkspaceMember(user.id))) {
       socket.disconnect(true);
@@ -1259,7 +1311,7 @@ io.on('connection', (socket) => {
   });
 
   // --- Yjs CRDT events ---
-  socket.on('yjs_join', async ({ fileId } = {}) => {
+  safeSocket('yjs_join', async ({ fileId } = {}) => {
     if (typeof fileId !== 'string' || !fileId) return;
     const user = await getSocketUser();
     if (!user || !(await store.isWorkspaceMember(user.id))) return;
@@ -1275,16 +1327,20 @@ io.on('connection', (socket) => {
     socket.leave(`yjs:${fileId}`);
   });
 
-  socket.on('yjs_update', async ({ fileId, update } = {}) => {
+  safeSocket('yjs_update', async ({ fileId, update } = {}) => {
     if (typeof fileId !== 'string' || !fileId) return;
+    if (!socket.rooms.has(`yjs:${fileId}`)) return;
+
     const user = await getSocketUser();
-    if (!user || !hasPermission(user.role, PERMISSIONS.EDIT_CODE)) {
+    if (!user || !(await store.isWorkspaceMember(user.id))) return;
+    if (!hasPermission(user.role, PERMISSIONS.EDIT_CODE)) {
       socket.emit('error_event', { error: 'Permission denied: Read-only role cannot edit code.' });
       return;
     }
 
     const applied = await yjsManager.applyClientUpdate(fileId, update);
     if (!applied) return;
+    publishYjsReplicaEvent({ type: 'update', fileId, update: applied.toString('base64') });
     socket.broadcast.to(`yjs:${fileId}`).emit('yjs_update', {
       fileId,
       update: applied,
@@ -1292,10 +1348,15 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('yjs_awareness', async ({ fileId, update } = {}) => {
+  safeSocket('yjs_awareness', async ({ fileId, update } = {}) => {
     if (typeof fileId !== 'string' || !fileId || !update) return;
+    if (!socket.rooms.has(`yjs:${fileId}`)) return;
+
+    const size = getByteLength(update);
+    if (size <= 0 || size > MAX_AWARENESS_BYTES) return;
+
     const user = await getSocketUser();
-    if (!user) return;
+    if (!user || !(await store.isWorkspaceMember(user.id))) return;
     socket.broadcast.to(`yjs:${fileId}`).emit('yjs_awareness', {
       fileId,
       update,
@@ -1304,9 +1365,9 @@ io.on('connection', (socket) => {
   });
 
   // --- Legacy full-file code_change kept guarded & synced with Yjs ---
-  socket.on('code_change', async (payload) => {
+  safeSocket('code_change', async (payload) => {
     const user = await getSocketUser();
-    if (!user || !hasPermission(user.role, PERMISSIONS.EDIT_CODE)) {
+    if (!user || !(await store.isWorkspaceMember(user.id)) || !hasPermission(user.role, PERMISSIONS.EDIT_CODE)) {
       socket.emit('error_event', { error: 'Permission denied: Read-only role cannot edit code.' });
       return;
     }
@@ -1321,6 +1382,7 @@ io.on('connection', (socket) => {
 
     const yjsUpdate = yjsManager.syncFromContent(fileId, content);
     if (yjsUpdate) {
+      publishYjsReplicaEvent({ type: 'update', fileId, update: yjsUpdate.toString('base64') });
       socket.broadcast.to(`yjs:${fileId}`).emit('yjs_update', { fileId, update: yjsUpdate, origin: 'legacy' });
     }
 
@@ -1332,7 +1394,7 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('cursor_move', async (payload) => {
+  safeSocket('cursor_move', async (payload) => {
     const user = await getSocketUser();
     const active = activeSockets.get(socket.id);
     if (!user || !active) return;
@@ -1354,9 +1416,9 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('chat_send', async (payload) => {
+  safeSocket('chat_send', async (payload) => {
     const user = await getSocketUser();
-    if (!user || !hasPermission(user.role, PERMISSIONS.SEND_CHAT)) {
+    if (!user || !(await store.isWorkspaceMember(user.id)) || !hasPermission(user.role, PERMISSIONS.SEND_CHAT)) {
       socket.emit('error_event', { error: 'Permission denied: Chat disabled for your role.' });
       return;
     }
@@ -1379,7 +1441,7 @@ io.on('connection', (socket) => {
     io.to(roomId).emit('chat_message', msg);
   });
 
-  socket.on('disconnect', async () => {
+  safeSocket('disconnect', async () => {
     const active = activeSockets.get(socket.id);
     if (active) {
       await logActivity(active.userId, active.userName, active.userRole, 'USER_LEFT', `${active.userName} disconnected`, { immediate: false });
@@ -1403,6 +1465,7 @@ async function shutdown(signal) {
     await yjsManager.flushAll();
     io.close();
     await new Promise((resolve) => server.close(resolve));
+    if (redisYjsSubClient) await redisYjsSubClient.quit().catch(() => {});
     if (redisPubClient) await redisPubClient.quit().catch(() => {});
     if (redisSubClient) await redisSubClient.quit().catch(() => {});
     await store.close();

@@ -4,6 +4,16 @@ import logger from './logger.js';
 const PERSIST_DEBOUNCE_MS = 600;
 const MAX_UPDATE_BYTES = 1_000_000;
 
+function toUint8Array(rawUpdate) {
+  if (rawUpdate instanceof Uint8Array) return rawUpdate;
+  if (Buffer.isBuffer(rawUpdate)) return new Uint8Array(rawUpdate);
+  if (ArrayBuffer.isView(rawUpdate)) {
+    return new Uint8Array(rawUpdate.buffer, rawUpdate.byteOffset, rawUpdate.byteLength);
+  }
+  if (rawUpdate instanceof ArrayBuffer) return new Uint8Array(rawUpdate);
+  return null;
+}
+
 export function createYjsManager({ getFileById, persistFileContent }) {
   /** @type {Map<string, { doc: Y.Doc, timer: NodeJS.Timeout | null }>} */
   const docs = new Map();
@@ -49,23 +59,32 @@ export function createYjsManager({ getFileById, persistFileContent }) {
     const entry = await ensureEntry(fileId);
     if (!entry) return null;
 
-    const bytes = rawUpdate instanceof Uint8Array
-      ? rawUpdate
-      : Buffer.isBuffer(rawUpdate)
-        ? new Uint8Array(rawUpdate)
-        : ArrayBuffer.isView(rawUpdate)
-          ? new Uint8Array(rawUpdate.buffer, rawUpdate.byteOffset, rawUpdate.byteLength)
-          : rawUpdate instanceof ArrayBuffer
-            ? new Uint8Array(rawUpdate)
-            : null;
-
+    const bytes = toUint8Array(rawUpdate);
     if (!bytes || bytes.byteLength === 0 || bytes.byteLength > MAX_UPDATE_BYTES) {
       return null;
     }
 
-    Y.applyUpdate(entry.doc, bytes, 'remote');
+    try {
+      Y.applyUpdate(entry.doc, bytes, 'remote');
+    } catch (err) {
+      logger.warn({ err, fileId, byteLength: bytes.byteLength }, 'Rejected malformed Yjs binary update');
+      return null;
+    }
+
     schedulePersist(fileId, entry);
     return Buffer.from(bytes);
+  }
+
+  function applyReplicaUpdate(fileId, rawUpdate) {
+    const entry = docs.get(fileId);
+    if (!entry) return;
+    const bytes = toUint8Array(rawUpdate);
+    if (!bytes || bytes.byteLength === 0 || bytes.byteLength > MAX_UPDATE_BYTES) return;
+    try {
+      Y.applyUpdate(entry.doc, bytes, 'replica');
+    } catch (err) {
+      logger.warn({ err, fileId }, 'Ignored malformed Yjs replica update');
+    }
   }
 
   function syncFromContent(fileId, newContent) {
@@ -120,6 +139,7 @@ export function createYjsManager({ getFileById, persistFileContent }) {
   return {
     getStateUpdate,
     applyClientUpdate,
+    applyReplicaUpdate,
     syncFromContent,
     destroyDoc,
     flushAll

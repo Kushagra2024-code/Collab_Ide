@@ -45,7 +45,7 @@ export function setAuthCookies(req, res, { accessToken, refreshToken }) {
       name: REFRESH_COOKIE,
       value: refreshToken,
       httpOnly: true,
-      sameSite: 'lax',
+      sameSite: 'strict',
       secure,
       path: '/api/auth',
       maxAge: REFRESH_TTL_SECONDS

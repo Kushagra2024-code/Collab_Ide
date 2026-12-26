@@ -705,8 +705,8 @@ function createPostgresStore(connectionString) {
         if (orig.type === 'folder') {
           const oldPrefix = `${orig.path}/`;
           const children = await client.query(
-            'SELECT id, path FROM files WHERE workspace_id = $1 AND path LIKE $2',
-            [workspaceId, `${oldPrefix}%`]
+            'SELECT id, path FROM files WHERE workspace_id = $1 AND LEFT(path, LENGTH($2)) = $2',
+            [workspaceId, oldPrefix]
           );
           for (const child of children.rows) {
             const childNewPath = `${newPath}/${child.path.slice(oldPrefix.length)}`;
@@ -782,8 +782,8 @@ function createPostgresStore(connectionString) {
         const deletedIds = [id];
         if (target.type === 'folder') {
           const children = await client.query(
-            'SELECT id FROM files WHERE workspace_id = $1 AND path LIKE $2',
-            [workspaceId, `${target.path}/%`]
+            'SELECT id FROM files WHERE workspace_id = $1 AND LEFT(path, LENGTH($2)) = $2',
+            [workspaceId, `${target.path}/`]
           );
           for (const row of children.rows) deletedIds.push(row.id);
         }

@@ -496,7 +496,20 @@ describe('HttpOnly cookies, refresh token rotation, and Yjs CRDT sync', () => {
     assert.ok(jar1.collab_access, 'missing collab_access cookie');
     assert.ok(jar1.collab_refresh, 'missing collab_refresh cookie');
     assert.ok(raw1.every((c) => /HttpOnly/i.test(c)), 'cookies must be HttpOnly');
-    assert.ok(raw1.every((c) => /SameSite=Lax/i.test(c)), 'cookies must be SameSite=Lax');
+    const accessRaw = raw1.find((c) => c.startsWith('collab_access='));
+    const refreshRaw = raw1.find((c) => c.startsWith('collab_refresh='));
+    assert.match(accessRaw, /SameSite=Lax/i);
+    assert.match(refreshRaw, /SameSite=Strict/i);
+
+    // Mutating request with disallowed Origin is rejected (CSRF defense-in-depth)
+    const csrfBad = await apiRequest(baseUrl, '/api/auth/refresh', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://evil.example',
+        Cookie: `collab_refresh=${jar1.collab_refresh}`
+      }
+    });
+    assert.equal(csrfBad.status, 403);
 
     // Cookie-only /api/auth/me succeeds without Authorization header
     const me = await apiRequest(baseUrl, '/api/auth/me', {
@@ -597,6 +610,12 @@ describe('HttpOnly cookies, refresh token rotation, and Yjs CRDT sync', () => {
 
     assert.equal(doc1.getText('monaco').toString(), 'A:HELLO WORLD:B');
     assert.equal(doc2.getText('monaco').toString(), 'A:HELLO WORLD:B');
+
+    // Malformed binary yjs_update & oversized yjs_awareness must not crash the server
+    s1.emit('yjs_update', { fileId, update: Buffer.from([0xff, 0xff, 0xff, 0x01]) });
+    s1.emit('yjs_awareness', { fileId, update: Buffer.alloc(20 * 1024) });
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal((await apiRequest(baseUrl, '/api/ready')).status, 200);
 
     // Viewer cannot apply yjs_update
     const viewerErr = new Promise((resolve) => sv.once('error_event', resolve));
