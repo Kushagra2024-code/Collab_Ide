@@ -1,5 +1,5 @@
-import { API_URL } from "../../config";
-import React from 'react';
+import { API_URL } from '../../config';
+import React, { useState } from 'react';
 import { X, Diff, RotateCcw } from 'lucide-react';
 import { DiffEditor } from '@monaco-editor/react';
 import { useWorkspace } from '../../context/WorkspaceContext';
@@ -11,43 +11,44 @@ export default function DiffViewerModal() {
     activeModal,
     setActiveModal,
     activeFile,
-    diffTarget
+    diffTarget,
+    setWorkspaceNotice
   } = useWorkspace();
 
-  const { can, currentUser } = useAuth();
+  const { can, authFetch } = useAuth();
+  const [error, setError] = useState(null);
 
   if (activeModal !== 'diff' || !diffTarget || !activeFile) return null;
 
   const handleRestore = async () => {
+    setError(null);
     if (!can(PERMISSIONS.RESTORE_VERSION)) {
-      alert('Permission denied: Viewers cannot restore version snapshots.');
+      setError('Permission denied: Viewers cannot restore version snapshots.');
       return;
     }
 
-    if (!confirm(`Restore ${activeFile.name} to Version ${diffTarget.versionNumber}?`)) return;
+    if (!confirm(`Restore ${activeFile.name} to Version ${diffTarget.versionNumber}? (Current state will be backed up automatically.)`)) return;
 
     try {
-      const res = await fetch(`${API_URL}/api/files/${activeFile.id}/restore`, {
+      const res = await authFetch(`${API_URL}/api/files/${activeFile.id}/restore`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          versionId: diffTarget.id,
-          userId: currentUser.id
-        })
+        body: JSON.stringify({ versionId: diffTarget.id })
       });
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        alert('File successfully restored!');
+        setWorkspaceNotice({ type: 'success', text: `Restored ${activeFile.name} to v${diffTarget.versionNumber} (backup saved).` });
         setActiveModal(null);
+      } else {
+        setError(data.error || 'Failed to restore snapshot');
       }
-    } catch (err) {
-      console.error(err);
+    } catch {
+      setError('Network error while restoring snapshot.');
     }
   };
 
   return (
     <div className="fixed inset-0 bg-black/80 backdrop-blur-md flex items-center justify-center z-50 p-4 animate-in fade-in duration-150">
       <div className="bg-dark-800 border border-gray-700 rounded-2xl w-full max-w-5xl h-[85vh] shadow-2xl overflow-hidden flex flex-col">
-        
         {/* Modal Header */}
         <div className="p-4 border-b border-gray-800 flex items-center justify-between bg-dark-900/80">
           <div className="flex items-center space-x-3">
@@ -83,6 +84,12 @@ export default function DiffViewerModal() {
           </div>
         </div>
 
+        {error && (
+          <div className="px-4 py-2 bg-red-500/10 border-b border-red-500/20 text-xs text-red-400">
+            {error}
+          </div>
+        )}
+
         {/* Diff Labels */}
         <div className="grid grid-cols-2 bg-dark-900 text-xs font-mono text-gray-400 border-b border-gray-800 px-4 py-1.5">
           <div>◄ Snapshot (v{diffTarget.versionNumber})</div>
@@ -93,7 +100,7 @@ export default function DiffViewerModal() {
         <div className="flex-1 relative bg-dark-900">
           <DiffEditor
             height="100%"
-            language={activeFile.language}
+            language={activeFile.language || 'plaintext'}
             original={diffTarget.content}
             modified={activeFile.content}
             theme="vs-dark"
@@ -106,7 +113,6 @@ export default function DiffViewerModal() {
             }}
           />
         </div>
-
       </div>
     </div>
   );

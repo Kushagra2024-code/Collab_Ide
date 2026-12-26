@@ -67,6 +67,7 @@ export default function TabBar() {
         <div className="flex items-center space-x-2 pr-2">
           {can(PERMISSIONS.EDIT_CODE) ? (
             <button
+              id="save-file-btn"
               onClick={() => saveFile(activeFile.id, 'Manual save snapshot')}
               className="px-2.5 py-1 rounded bg-brand-600/20 text-brand-400 border border-brand-500/30 hover:bg-brand-600 hover:text-white flex items-center space-x-1 text-xs font-medium transition-colors"
               title="Save File & Create Version Snapshot (Ctrl+S)"

@@ -1,6 +1,6 @@
-import { API_URL } from "../../config";
+import { API_URL } from '../../config';
 import React, { useEffect, useState } from 'react';
-import { X, History, GitCommit, Eye, RotateCcw, Clock, FileCode } from 'lucide-react';
+import { X, History, GitCommit, Eye, RotateCcw, Clock } from 'lucide-react';
 import { useWorkspace } from '../../context/WorkspaceContext';
 import { useAuth } from '../../context/AuthContext';
 import { PERMISSIONS } from '../../utils/rbacPermissions';
@@ -10,23 +10,30 @@ export default function VersionHistoryModal() {
     activeModal,
     setActiveModal,
     activeFile,
-    setDiffTarget
+    setDiffTarget,
+    setWorkspaceNotice
   } = useWorkspace();
 
-  const { can, currentUser } = useAuth();
+  const { can, authFetch } = useAuth();
   const [versions, setVersions] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
+  const [error, setError] = useState(null);
 
   useEffect(() => {
     if (activeModal === 'versions' && activeFile) {
       setIsLoading(true);
-      fetch(`${API_URL}/api/files/${activeFile.id}/versions`)
-        .then(res => res.json())
-        .then(data => setVersions(data))
-        .catch(err => console.error(err))
+      setError(null);
+      authFetch(`${API_URL}/api/files/${activeFile.id}/versions`)
+        .then(async (res) => {
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || 'Failed to load version history');
+          return data;
+        })
+        .then((data) => setVersions(Array.isArray(data) ? data : []))
+        .catch((err) => setError(err.message))
         .finally(() => setIsLoading(false));
     }
-  }, [activeModal, activeFile]);
+  }, [activeModal, activeFile, authFetch]);
 
   if (activeModal !== 'versions') return null;
 
@@ -36,38 +43,34 @@ export default function VersionHistoryModal() {
   };
 
   const handleRestoreVersion = async (versionId) => {
+    if (!activeFile) return;
     if (!can(PERMISSIONS.RESTORE_VERSION)) {
-      alert('Permission denied: Viewers cannot restore file versions.');
+      setWorkspaceNotice({ type: 'error', text: 'Permission denied: Viewers cannot restore file versions.' });
       return;
     }
 
-    if (!confirm('Are you sure you want to restore the file to this version snapshot?')) return;
+    if (!confirm('Are you sure you want to restore this snapshot? (A backup of the current content will be saved automatically.)')) return;
 
     try {
-      const res = await fetch(`${API_URL}/api/files/${activeFile.id}/restore`, {
+      const res = await authFetch(`${API_URL}/api/files/${activeFile.id}/restore`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          versionId,
-          userId: currentUser.id
-        })
+        body: JSON.stringify({ versionId })
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        alert('File successfully restored to snapshot!');
+        setWorkspaceNotice({ type: 'success', text: 'File restored to snapshot (backup saved).' });
         setActiveModal(null);
       } else {
-        alert(data.error || 'Failed to restore snapshot');
+        setError(data.error || 'Failed to restore snapshot');
       }
-    } catch (err) {
-      console.error(err);
+    } catch {
+      setError('Network error while restoring snapshot.');
     }
   };
 
   return (
     <div className="fixed inset-0 bg-black/70 backdrop-blur-md flex items-center justify-center z-50 p-4 animate-in fade-in duration-150">
       <div className="bg-dark-800 border border-gray-700 rounded-2xl w-full max-w-2xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
-        
         {/* Header */}
         <div className="p-4 border-b border-gray-800 flex items-center justify-between bg-dark-900/60">
           <div className="flex items-center space-x-2">
@@ -86,6 +89,12 @@ export default function VersionHistoryModal() {
 
         {/* Timeline List */}
         <div className="p-4 overflow-y-auto space-y-3 flex-1">
+          {error && (
+            <div className="p-3 bg-red-500/10 border border-red-500/20 rounded-xl text-xs text-red-400">
+              {error}
+            </div>
+          )}
+
           {isLoading ? (
             <div className="text-center py-8 text-xs text-gray-400">Loading version snapshots...</div>
           ) : versions.length === 0 ? (
@@ -144,7 +153,6 @@ export default function VersionHistoryModal() {
             ))
           )}
         </div>
-
       </div>
     </div>
   );

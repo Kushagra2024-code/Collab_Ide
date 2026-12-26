@@ -9,16 +9,17 @@ export default function ActivityLogModal() {
 
   if (activeModal !== 'activity') return null;
 
-  const filteredLogs = activityLogs.filter(log => {
-    const matchesSearch = log.details.toLowerCase().includes(searchTerm.toLowerCase()) ||
-                          log.userName.toLowerCase().includes(searchTerm.toLowerCase());
+  const filteredLogs = activityLogs.filter((log) => {
+    const q = searchTerm.toLowerCase();
+    const matchesSearch = (log.details || '').toLowerCase().includes(q) ||
+                          (log.userName || '').toLowerCase().includes(q);
     const matchesFilter = filterType === 'ALL' || log.action === filterType;
     return matchesSearch && matchesFilter;
   });
 
-  const getActionBadgeColor = (action) => {
+  const getActionBadgeColor = (action = '') => {
     if (action.includes('CREATED')) return 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30';
-    if (action.includes('DELETED')) return 'bg-red-500/20 text-red-400 border-red-500/30';
+    if (action.includes('DELETED') || action.includes('REMOVED')) return 'bg-red-500/20 text-red-400 border-red-500/30';
     if (action.includes('ROLE')) return 'bg-purple-500/20 text-purple-400 border-purple-500/30';
     if (action.includes('RESTORE')) return 'bg-sky-500/20 text-sky-400 border-sky-500/30';
     return 'bg-brand-500/20 text-brand-400 border-brand-500/30';
@@ -65,9 +66,16 @@ export default function ActivityLogModal() {
               <option value="ALL">All Event Types</option>
               <option value="FILE_SAVED">File Edits</option>
               <option value="FILE_CREATED">File Creations</option>
-              <option value="FILE_DELETED">File Deletions</option>
+              <option value="FOLDER_CREATED">Folder Creations</option>
+              <option value="ITEM_RENAMED">Item Renames</option>
+              <option value="ITEM_DELETED">Item Deletions</option>
+              <option value="VERSION_RESTORED">Version Restores</option>
+              <option value="CODE_EXECUTED">Code Executions</option>
               <option value="ROLE_UPDATED">RBAC Role Updates</option>
+              <option value="MEMBER_REMOVED">Member Removals</option>
               <option value="USER_JOINED">User Joins</option>
+              <option value="USER_LOGIN">User Logins</option>
+              <option value="USER_REGISTERED">Registrations</option>
             </select>
           </div>
         </div>

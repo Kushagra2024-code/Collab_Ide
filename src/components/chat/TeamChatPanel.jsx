@@ -13,18 +13,20 @@ export default function TeamChatPanel() {
 
   if (!isChatOpen) return null;
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
     if (!textInput.trim()) return;
 
     let snippet = null;
     if (includeSnippet && activeFile) {
-      snippet = activeFile.content.slice(0, 150) + '...';
+      snippet = (activeFile.content || '').slice(0, 150) + (activeFile.content?.length > 150 ? '...' : '');
     }
 
-    sendChatMessage(textInput.trim(), snippet);
-    setTextInput('');
-    setIncludeSnippet(false);
+    const result = await sendChatMessage(textInput.trim(), snippet);
+    if (result?.ok) {
+      setTextInput('');
+      setIncludeSnippet(false);
+    }
   };
 
   return (

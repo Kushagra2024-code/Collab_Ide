@@ -27,3 +27,6 @@ dist-ssr
 .env
 .env.local
 .env.*.local
+
+# Local persistent runtime data (never commit user emails or logs)
+server/data/

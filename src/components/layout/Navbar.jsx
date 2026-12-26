@@ -71,14 +71,14 @@ export default function Navbar({
         <div className="flex items-center space-x-1">
           <Circle className="w-2.5 h-2.5 fill-emerald-500 text-emerald-500 animate-pulse" />
           <span className="text-xs font-semibold text-gray-300">
-            {onlineCollaborators.length > 0 ? onlineCollaborators.length : 1} Active Now
+            {onlineCollaborators.length} Active Now
           </span>
         </div>
         <div className="flex -space-x-1.5 overflow-hidden">
           {onlineCollaborators.map((collab, i) => (
             <div
               key={i}
-              title={`${collab.userName} (${collab.userRole.toUpperCase()})`}
+              title={`${collab.userName} (${(collab.userRole || 'viewer').toUpperCase()})`}
               className="w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold text-white border-2 border-dark-800 transition-transform hover:scale-110 ring-2 ring-emerald-500/50"
               style={{ backgroundColor: collab.userAvatarColor || '#8B5CF6' }}
             >

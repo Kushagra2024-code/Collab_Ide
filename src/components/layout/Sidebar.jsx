@@ -72,7 +72,7 @@ function TreeNode({ item, level = 0, selectedParentId, setSelectedParentId }) {
         onClick={() => {
           if (isFolder) {
             setIsOpen(!isOpen);
-            setSelectedParentId(item.id);
+            setSelectedParentId(isSelectedParent ? null : item.id);
           } else {
             openFile(item.id);
           }
@@ -106,30 +106,34 @@ function TreeNode({ item, level = 0, selectedParentId, setSelectedParentId }) {
         </div>
 
         {/* Hover Actions: Rename & Delete */}
-        {!isRenaming && can(PERMISSIONS.CREATE_FILE) && (
+        {!isRenaming && (can(PERMISSIONS.CREATE_FILE) || can(PERMISSIONS.DELETE_FILE)) && (
           <div className="opacity-0 group-hover:opacity-100 flex items-center space-x-1 transition-opacity">
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                setIsRenaming(true);
-              }}
-              title="Rename"
-              className="p-0.5 text-gray-500 hover:text-brand-400 transition-colors"
-            >
-              <Edit2 className="w-3 h-3" />
-            </button>
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                if (confirm(`Delete ${item.name}${isFolder ? ' and all nested contents' : ''}?`)) {
-                  deleteItem(item.id);
-                }
-              }}
-              title="Delete"
-              className="p-0.5 text-gray-500 hover:text-red-400 transition-colors"
-            >
-              <Trash2 className="w-3 h-3" />
-            </button>
+            {can(PERMISSIONS.CREATE_FILE) && (
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setIsRenaming(true);
+                }}
+                title="Rename"
+                className="p-0.5 text-gray-500 hover:text-brand-400 transition-colors"
+              >
+                <Edit2 className="w-3 h-3" />
+              </button>
+            )}
+            {can(PERMISSIONS.DELETE_FILE) && (
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (confirm(`Delete ${item.name}${isFolder ? ' and all nested contents' : ''}?`)) {
+                    deleteItem(item.id);
+                  }
+                }}
+                title="Delete"
+                className="p-0.5 text-gray-500 hover:text-red-400 transition-colors"
+              >
+                <Trash2 className="w-3 h-3" />
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -223,9 +227,20 @@ export default function Sidebar() {
       {/* Creation Modal / Form */}
       {createMode && (
         <form onSubmit={handleCreateSubmit} className="p-2.5 bg-dark-900 border-b border-gray-800 space-y-2">
-          <div className="text-[10px] uppercase font-bold text-brand-400 flex items-center space-x-1">
-            <span>New {createMode === 'folder' ? 'Folder' : 'File'} in:</span>
-            <span className="text-white font-mono">{selectedParent ? selectedParent.name : 'root'}</span>
+          <div className="text-[10px] uppercase font-bold text-brand-400 flex items-center justify-between">
+            <div className="flex items-center space-x-1 truncate">
+              <span>New {createMode === 'folder' ? 'Folder' : 'File'} in:</span>
+              <span className="text-white font-mono">{selectedParent ? selectedParent.name : 'root'}</span>
+            </div>
+            {selectedParent && (
+              <button
+                type="button"
+                onClick={() => setSelectedParentId(null)}
+                className="text-[10px] text-gray-400 hover:text-white normal-case font-normal underline ml-1 shrink-0"
+              >
+                Use root
+              </button>
+            )}
           </div>
           <input
             type="text"
@@ -254,7 +269,12 @@ export default function Sidebar() {
       )}
 
       {/* Nested Tree List */}
-      <div className="flex-1 overflow-y-auto py-2 px-2 space-y-0.5">
+      <div
+        className="flex-1 overflow-y-auto py-2 px-2 space-y-0.5"
+        onClick={(e) => {
+          if (e.target === e.currentTarget) setSelectedParentId(null);
+        }}
+      >
         {rootItems.map(item => (
           <TreeNode
             key={item.id}
@@ -270,7 +290,7 @@ export default function Sidebar() {
       <div className="p-3 border-t border-gray-800/80 bg-dark-900/50">
         <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-gray-400 mb-2">
           <span>Active Team</span>
-          <span className="text-emerald-400">{onlineCollaborators.length || 1} online</span>
+          <span className="text-emerald-400">{onlineCollaborators.length} online</span>
         </div>
         <div className="space-y-1 max-h-32 overflow-y-auto">
           {onlineCollaborators.map((collab, idx) => (
