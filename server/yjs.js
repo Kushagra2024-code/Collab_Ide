@@ -3,6 +3,7 @@ import logger from './logger.js';
 
 const PERSIST_DEBOUNCE_MS = 600;
 const MAX_UPDATE_BYTES = 1_000_000;
+const DEFAULT_IDLE_EVICT_MS = Number(process.env.YJS_IDLE_EVICT_MS) || 10 * 60 * 1000;
 
 function toUint8Array(rawUpdate) {
   if (rawUpdate instanceof Uint8Array) return rawUpdate;
@@ -15,12 +16,15 @@ function toUint8Array(rawUpdate) {
 }
 
 export function createYjsManager({ getFileById, persistFileContent }) {
-  /** @type {Map<string, { doc: Y.Doc, timer: NodeJS.Timeout | null }>} */
+  /** @type {Map<string, { doc: Y.Doc, timer: NodeJS.Timeout | null, lastAccess: number }>} */
   const docs = new Map();
 
   async function ensureEntry(fileId) {
     const existing = docs.get(fileId);
-    if (existing) return existing;
+    if (existing) {
+      existing.lastAccess = Date.now();
+      return existing;
+    }
 
     const file = await getFileById(fileId);
     if (!file || file.type === 'folder') return null;
@@ -31,7 +35,7 @@ export function createYjsManager({ getFileById, persistFileContent }) {
       yText.insert(0, file.content);
     }
 
-    const entry = { doc, timer: null };
+    const entry = { doc, timer: null, lastAccess: Date.now() };
     docs.set(fileId, entry);
     return entry;
   }
@@ -71,6 +75,7 @@ export function createYjsManager({ getFileById, persistFileContent }) {
       return null;
     }
 
+    entry.lastAccess = Date.now();
     schedulePersist(fileId, entry);
     return Buffer.from(bytes);
   }
@@ -82,6 +87,7 @@ export function createYjsManager({ getFileById, persistFileContent }) {
     if (!bytes || bytes.byteLength === 0 || bytes.byteLength > MAX_UPDATE_BYTES) return;
     try {
       Y.applyUpdate(entry.doc, bytes, 'replica');
+      entry.lastAccess = Date.now();
     } catch (err) {
       logger.warn({ err, fileId }, 'Ignored malformed Yjs replica update');
     }
@@ -90,6 +96,7 @@ export function createYjsManager({ getFileById, persistFileContent }) {
   function syncFromContent(fileId, newContent) {
     const entry = docs.get(fileId);
     if (!entry) return null;
+    entry.lastAccess = Date.now();
 
     const yText = entry.doc.getText('monaco');
     const current = yText.toString();
@@ -119,6 +126,33 @@ export function createYjsManager({ getFileById, persistFileContent }) {
     docs.delete(fileId);
   }
 
+  async function evictIdleDocs({ isRoomEmpty, idleMs = DEFAULT_IDLE_EVICT_MS } = {}) {
+    const now = Date.now();
+    let evicted = 0;
+    for (const [fileId, entry] of docs.entries()) {
+      if (now - entry.lastAccess < idleMs) continue;
+      if (typeof isRoomEmpty === 'function' && !(await isRoomEmpty(fileId))) continue;
+      if (entry.timer) {
+        clearTimeout(entry.timer);
+        entry.timer = null;
+        try {
+          const content = entry.doc.getText('monaco').toString();
+          await persistFileContent(fileId, content);
+        } catch (err) {
+          logger.error({ err, fileId }, 'Error flushing idle Yjs doc before eviction');
+          continue;
+        }
+      }
+      entry.doc.destroy();
+      docs.delete(fileId);
+      evicted += 1;
+    }
+    if (evicted > 0) {
+      logger.info({ evicted, remaining: docs.size }, 'Evicted idle Yjs documents from memory');
+    }
+    return evicted;
+  }
+
   async function flushAll() {
     const tasks = [];
     for (const [fileId, entry] of docs.entries()) {
@@ -136,12 +170,18 @@ export function createYjsManager({ getFileById, persistFileContent }) {
     await Promise.all(tasks);
   }
 
+  function getDocCount() {
+    return docs.size;
+  }
+
   return {
     getStateUpdate,
     applyClientUpdate,
     applyReplicaUpdate,
     syncFromContent,
     destroyDoc,
-    flushAll
+    evictIdleDocs,
+    flushAll,
+    getDocCount
   };
 }

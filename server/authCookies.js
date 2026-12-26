@@ -70,7 +70,7 @@ export function clearAuthCookies(req, res) {
       name: REFRESH_COOKIE,
       value: '',
       httpOnly: true,
-      sameSite: 'lax',
+      sameSite: 'strict',
       secure,
       path: '/api/auth',
       maxAge: 0

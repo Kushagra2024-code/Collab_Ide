@@ -8,6 +8,7 @@ import { createClient } from 'redis';
 import cors from 'cors';
 import helmet from 'helmet';
 import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
+import { RedisStore } from 'rate-limit-redis';
 import jwt from 'jsonwebtoken';
 import pinoHttp from 'pino-http';
 import fs from 'fs';
@@ -133,40 +134,62 @@ app.use((req, res, next) => {
 });
 app.use(express.json({ limit: '1mb' }));
 
-// Rate limiters
-const generalLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 300,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many requests, please slow down.' }
-});
-
-const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 30,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many authentication attempts. Please try again later.' }
-});
+// Rate limiters (automatically use RedisStore across replicas when REDIS_URL is connected)
+function createLazyLimiter(prefix, options) {
+  let instance = null;
+  return (req, res, next) => {
+    if (!instance) {
+      const storeOpt = redisPubClient?.isOpen
+        ? {
+            store: new RedisStore({
+              prefix: `rl:${prefix}:`,
+              sendCommand: (...args) => redisPubClient.sendCommand(args)
+            })
+          }
+        : {};
+      instance = rateLimit({
+        ...options,
+        ...storeOpt,
+        standardHeaders: true,
+        legacyHeaders: false
+      });
+    }
+    return instance(req, res, next);
+  };
+}
 
 const userOrIpKey = (req) => (req.authUser?.id ? `user:${req.authUser.id}` : ipKeyGenerator(req.ip));
 
-const executeLimiter = rateLimit({
+const generalLimiter = createLazyLimiter('general', {
+  windowMs: 60 * 1000,
+  max: 300,
+  message: { error: 'Too many requests, please slow down.' }
+});
+
+const authLimiter = createLazyLimiter('auth', {
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  message: { error: 'Too many authentication attempts. Please try again later.' }
+});
+
+const joinLimiter = createLazyLimiter('join', {
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  keyGenerator: userOrIpKey,
+  message: { error: 'Too many workspace join attempts. Please try again later.' }
+});
+
+const executeLimiter = createLazyLimiter('execute', {
   windowMs: 60 * 1000,
   max: 20,
   keyGenerator: userOrIpKey,
-  standardHeaders: true,
-  legacyHeaders: false,
   message: { error: 'Execution rate limit exceeded. Please wait before running again.' }
 });
 
-const aiLimiter = rateLimit({
+const aiLimiter = createLazyLimiter('ai', {
   windowMs: 60 * 1000,
   max: 20,
   keyGenerator: userOrIpKey,
-  standardHeaders: true,
-  legacyHeaders: false,
   message: { error: 'AI request rate limit exceeded. Please wait a moment.' }
 });
 
@@ -349,8 +372,17 @@ async function setupRedisAdapter() {
 // Active Socket presence map
 const activeSockets = new Map();
 
-function broadcastPresence(roomId = store.getWorkspaceId()) {
-  io.to(roomId).emit('presence_update', Array.from(activeSockets.values()));
+async function broadcastPresence(roomId = store.getWorkspaceId()) {
+  try {
+    const sockets = await io.in(roomId).fetchSockets();
+    const list = sockets
+      .map((s) => s.data?.presence)
+      .filter(Boolean);
+    io.to(roomId).emit('presence_update', list);
+  } catch (err) {
+    logger.warn({ err }, 'Failed to aggregate cross-node presence; falling back to local map');
+    io.to(roomId).emit('presence_update', Array.from(activeSockets.values()));
+  }
 }
 
 async function broadcastWorkspaceUpdate() {
@@ -533,15 +565,18 @@ app.post('/api/auth/register', authLimiter, validate(registerSchema), asyncHandl
     passwordHash: hashPassword(password)
   };
 
-  await store.createUser(newUser, { joinWorkspace: shouldJoinWorkspace });
-  const { accessToken } = await issueSession(req, res, newUser);
+  const { user: createdUser, joinedWorkspace } = await store.createUser(newUser, {
+    joinWorkspace: shouldJoinWorkspace,
+    inviteProvided: Boolean(inviteCode)
+  });
+  const { accessToken } = await issueSession(req, res, createdUser);
 
-  if (shouldJoinWorkspace) {
-    await logActivity(newUser.id, newUser.name, newUser.role, 'USER_REGISTERED', `Created account "${newUser.name}" (${assignedRole.toUpperCase()})`);
+  if (joinedWorkspace) {
+    await logActivity(createdUser.id, createdUser.name, createdUser.role, 'USER_REGISTERED', `Created account "${createdUser.name}" (${createdUser.role.toUpperCase()})`);
     await broadcastWorkspaceUpdate();
   }
 
-  res.status(201).json({ token: accessToken, user: { ...sanitizeUser(newUser), isMember: shouldJoinWorkspace } });
+  res.status(201).json({ token: accessToken, user: { ...sanitizeUser(createdUser), isMember: joinedWorkspace } });
 }));
 
 app.post('/api/auth/refresh', authLimiter, asyncHandler(async (req, res) => {
@@ -638,7 +673,7 @@ app.get('/api/workspace', verifyJwt, requireWorkspaceMember, asyncHandler(async 
   res.json(await serializeWorkspace({ includeInviteCode: canSeeInvite }));
 }));
 
-app.post('/api/workspace/join', verifyJwt, validate(joinWorkspaceSchema), asyncHandler(async (req, res) => {
+app.post('/api/workspace/join', verifyJwt, joinLimiter, validate(joinWorkspaceSchema), asyncHandler(async (req, res) => {
   const { inviteCode } = req.validatedBody;
   const ws = await store.getWorkspace();
 
@@ -704,9 +739,14 @@ app.put(
     for (const active of activeSockets.values()) {
       if (active.userId === targetUser.id) active.userRole = newRole;
     }
+    for (const s of io.sockets.sockets.values()) {
+      if (s.data?.userId === targetUser.id && s.data?.presence) {
+        s.data.presence.userRole = newRole;
+      }
+    }
 
     await logActivity(requester.id, requester.name, requester.role, 'ROLE_UPDATED', `Updated ${targetUser.name}'s role to ${newRole.toUpperCase()}`);
-    broadcastPresence();
+    await broadcastPresence();
     await broadcastWorkspaceUpdate();
     io.to(store.getWorkspaceId()).emit('role_updated', { userId: targetUser.id, newRole });
     return res.json({ success: true, member: { ...sanitizeUser(updated), userId: targetUser.id, role: newRole } });
@@ -900,6 +940,7 @@ app.put(
     // Converge active Yjs doc if REST API updated content
     const yjsUpdate = yjsManager.syncFromContent(id, content);
     if (yjsUpdate) {
+      publishYjsReplicaEvent({ type: 'update', fileId: id, update: yjsUpdate.toString('base64') });
       io.to(`yjs:${id}`).emit('yjs_update', { fileId: id, update: yjsUpdate, origin: 'server' });
     }
 
@@ -954,6 +995,7 @@ app.post(
 
     const yjsUpdate = yjsManager.syncFromContent(id, result.file.content);
     if (yjsUpdate) {
+      publishYjsReplicaEvent({ type: 'update', fileId: id, update: yjsUpdate.toString('base64') });
       io.to(`yjs:${id}`).emit('yjs_update', { fileId: id, update: yjsUpdate, origin: 'server' });
     }
 
@@ -1296,7 +1338,7 @@ io.on('connection', (socket) => {
     }
 
     socket.join(roomId);
-    activeSockets.set(socket.id, {
+    const presence = {
       socketId: socket.id,
       userId: user.id,
       userName: user.name,
@@ -1304,10 +1346,12 @@ io.on('connection', (socket) => {
       userAvatarColor: user.avatarColor || '#8B5CF6',
       fileId: null,
       cursor: { line: 1, column: 1 }
-    });
+    };
+    socket.data.presence = presence;
+    activeSockets.set(socket.id, presence);
 
     await logActivity(user.id, user.name, user.role, 'USER_JOINED', `${user.name} joined workspace`, { immediate: false });
-    broadcastPresence(roomId);
+    await broadcastPresence(roomId);
   });
 
   // --- Yjs CRDT events ---
@@ -1452,11 +1496,17 @@ io.on('connection', (socket) => {
   });
 });
 
+let yjsEvictInterval = null;
+let dbPruneInterval = null;
+
 // Graceful shutdown
 async function shutdown(signal) {
   if (isShuttingDown) return;
   isShuttingDown = true;
   logger.info({ signal }, 'Flushing Yjs docs and store, shutting down gracefully');
+
+  if (yjsEvictInterval) clearInterval(yjsEvictInterval);
+  if (dbPruneInterval) clearInterval(dbPruneInterval);
 
   const forceExit = setTimeout(() => process.exit(1), 5000);
   forceExit.unref();
@@ -1480,10 +1530,32 @@ async function shutdown(signal) {
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
 
-// Bootstrap store + optional Redis adapter + HTTP server
+// Bootstrap store + optional Redis adapter + maintenance jobs + HTTP server
 async function start() {
   await store.init();
   await setupRedisAdapter();
+
+  yjsEvictInterval = setInterval(() => {
+    yjsManager.evictIdleDocs({
+      isRoomEmpty: async (fileId) => {
+        const sockets = await io.in(`yjs:${fileId}`).fetchSockets();
+        return sockets.length === 0;
+      }
+    }).catch((err) => logger.error({ err }, 'Error during idle Yjs doc eviction'));
+  }, 2 * 60 * 1000);
+  yjsEvictInterval.unref();
+
+  dbPruneInterval = setInterval(() => {
+    store.prune()
+      .then((stats) => {
+        if (stats && Object.values(stats).some((n) => n > 0)) {
+          logger.info({ stats }, 'Pruned expired/old database records');
+        }
+      })
+      .catch((err) => logger.error({ err }, 'Error during periodic DB pruning'));
+  }, 60 * 60 * 1000);
+  dbPruneInterval.unref();
+
   const PORT = Number(process.env.PORT) || 5000;
   server.listen(PORT, () => {
     logger.info({

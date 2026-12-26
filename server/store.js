@@ -151,7 +151,7 @@ function createJsonStore() {
         db.workspace.members.push({ userId: user.id, role: user.role, joinedAt: new Date().toISOString() });
       }
       persist();
-      return user;
+      return { user, joinedWorkspace: Boolean(joinWorkspace) };
     },
     async bumpTokenVersion(userId) {
       const user = db.users.find((u) => u.id === userId);
@@ -401,6 +401,13 @@ function createJsonStore() {
       if (immediate) persist();
       else schedulePersist();
       return entry;
+    },
+    async prune() {
+      const now = Date.now();
+      const before = db.refreshTokens.length;
+      db.refreshTokens = db.refreshTokens.filter((t) => new Date(t.expiresAt).getTime() > now);
+      if (db.refreshTokens.length !== before) persist();
+      return { refreshTokensRemoved: before - db.refreshTokens.length };
     }
   };
 }
@@ -491,23 +498,45 @@ function createPostgresStore(connectionString) {
       const res = await pool.query('SELECT * FROM users WHERE LOWER(email) = LOWER($1)', [email]);
       return mapUserRow(res.rows[0]);
     },
-    async createUser(user, { joinWorkspace }) {
+    async createUser(user, { joinWorkspace, inviteProvided = false }) {
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
-        await client.query(
-          `INSERT INTO users (id, name, email, role, auth_provider, avatar_color, initials, password_hash, token_version)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-          [user.id, user.name, user.email, user.role, user.authProvider || 'local', user.avatarColor, user.initials, user.passwordHash, user.tokenVersion || 0]
-        );
-        if (joinWorkspace) {
+        let effectiveRole = user.role;
+        let effectiveJoin = joinWorkspace;
+
+        try {
+          await client.query(
+            `INSERT INTO users (id, name, email, role, auth_provider, avatar_color, initials, password_hash, token_version)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+            [user.id, user.name, user.email, effectiveRole, user.authProvider || 'local', user.avatarColor, user.initials, user.passwordHash, user.tokenVersion || 0]
+          );
+        } catch (insertErr) {
+          if (insertErr.code === '23505' && insertErr.constraint === 'idx_users_single_owner') {
+            // Concurrent first-user signup lost the race; demote to least-privilege viewer
+            await client.query('ROLLBACK');
+            await client.query('BEGIN');
+            effectiveRole = 'viewer';
+            effectiveJoin = Boolean(inviteProvided);
+            await client.query(
+              `INSERT INTO users (id, name, email, role, auth_provider, avatar_color, initials, password_hash, token_version)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+              [user.id, user.name, user.email, effectiveRole, user.authProvider || 'local', user.avatarColor, user.initials, user.passwordHash, user.tokenVersion || 0]
+            );
+          } else {
+            throw insertErr;
+          }
+        }
+
+        if (effectiveJoin) {
           await client.query(
             'INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, $3)',
-            [workspaceId, user.id, user.role]
+            [workspaceId, user.id, effectiveRole]
           );
         }
         await client.query('COMMIT');
-        return user;
+        user.role = effectiveRole;
+        return { user, joinedWorkspace: effectiveJoin };
       } catch (err) {
         await client.query('ROLLBACK');
         throw err;
@@ -920,6 +949,39 @@ function createPostgresStore(connectionString) {
         [entry.id, workspaceId, entry.timestamp, entry.userId, entry.userName, entry.userRole, entry.action, entry.details]
       );
       return entry;
+    },
+    async prune() {
+      const rt = await pool.query('DELETE FROM refresh_tokens WHERE expires_at < NOW()');
+      const act = await pool.query(
+        `DELETE FROM activity_logs
+         WHERE workspace_id = $1 AND id NOT IN (
+           SELECT id FROM activity_logs WHERE workspace_id = $1 ORDER BY timestamp DESC LIMIT $2
+         )`,
+        [workspaceId, MAX_ACTIVITY_ENTRIES]
+      );
+      const chat = await pool.query(
+        `DELETE FROM chat_messages
+         WHERE workspace_id = $1 AND id NOT IN (
+           SELECT id FROM chat_messages WHERE workspace_id = $1 ORDER BY timestamp DESC LIMIT 500
+         )`,
+        [workspaceId]
+      );
+      const vers = await pool.query(
+        `DELETE FROM file_versions
+         WHERE workspace_id = $1 AND id IN (
+           SELECT id FROM (
+             SELECT id, ROW_NUMBER() OVER (PARTITION BY file_id ORDER BY version_number DESC) AS rn
+             FROM file_versions WHERE workspace_id = $1
+           ) ranked WHERE rn > $2
+         )`,
+        [workspaceId, MAX_VERSIONS_PER_FILE]
+      );
+      return {
+        refreshTokensRemoved: rt.rowCount || 0,
+        activityRemoved: act.rowCount || 0,
+        chatRemoved: chat.rowCount || 0,
+        versionsRemoved: vers.rowCount || 0
+      };
     }
   };
 }
