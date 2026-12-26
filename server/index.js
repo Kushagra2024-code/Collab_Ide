@@ -3,6 +3,8 @@ import crypto from 'crypto';
 import express from 'express';
 import { createServer } from 'http';
 import { Server } from 'socket.io';
+import { createAdapter } from '@socket.io/redis-adapter';
+import { createClient } from 'redis';
 import cors from 'cors';
 import helmet from 'helmet';
 import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
@@ -13,7 +15,20 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 
 import logger from './logger.js';
-import { loadDb, saveDb, generateInviteCode, getDbStatus } from './db.js';
+import { createStore } from './store.js';
+import { createYjsManager } from './yjs.js';
+import {
+  ACCESS_COOKIE,
+  ACCESS_TTL_SECONDS,
+  REFRESH_TTL_SECONDS,
+  parseCookies,
+  hashRefreshToken,
+  generateRefreshToken,
+  setAuthCookies,
+  clearAuthCookies,
+  extractAccessTokenFromRequest,
+  extractRefreshTokenFromRequest
+} from './authCookies.js';
 import { runInSandbox, getSupportedLanguages, getActiveExecutions } from './sandbox.js';
 import { generateCompletion, getAiProvider } from './ai.js';
 import {
@@ -50,8 +65,6 @@ if (!JWT_SECRET || Buffer.byteLength(JWT_SECRET, 'utf8') < 32) {
 }
 
 const IS_PROD = process.env.NODE_ENV === 'production';
-const MAX_ACTIVITY_ENTRIES = 500;
-const MAX_VERSIONS_PER_FILE = 100;
 let isShuttingDown = false;
 
 // Strict CORS allowlist
@@ -61,11 +74,18 @@ const ALLOWED_ORIGINS = rawOrigins
   : (IS_PROD ? [] : ['http://localhost:5173', 'http://localhost:3000', 'http://localhost:5000', 'http://127.0.0.1:5173', 'http://127.0.0.1:3000']);
 
 function corsOriginCheck(origin, callback) {
-  // Allow same-origin / non-browser requests with no Origin header
   if (!origin) return callback(null, true);
   if (ALLOWED_ORIGINS.includes(origin)) return callback(null, true);
   return callback(new Error('Origin not allowed by CORS policy'));
 }
+
+const asyncHandler = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+
+const store = createStore();
+const yjsManager = createYjsManager({
+  getFileById: (fileId) => store.getFileById(fileId),
+  persistFileContent: (fileId, content) => store.updateFileContentSilent(fileId, content)
+});
 
 const app = express();
 app.disable('x-powered-by');
@@ -114,7 +134,7 @@ const generalLimiter = rateLimit({
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 20,
+  max: 30,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many authentication attempts. Please try again later.' }
@@ -179,26 +199,23 @@ function sanitizeUser(user) {
   return safeUser;
 }
 
-function getWorkspaceMembersWithDetails() {
-  return db.workspace.members
-    .map((m) => {
-      const user = db.users.find((u) => u.id === m.userId);
-      if (!user) return null;
-      return { ...sanitizeUser(user), userId: m.userId, role: user.role, joinedAt: m.joinedAt };
-    })
-    .filter(Boolean);
-}
-
-function serializeWorkspace({ includeInviteCode = false } = {}) {
+async function serializeWorkspace({ includeInviteCode = false } = {}) {
+  const ws = await store.getWorkspace();
+  const members = await store.getWorkspaceMembers();
   const base = {
-    id: db.workspace.id,
-    name: db.workspace.name,
-    description: db.workspace.description,
-    createdAt: db.workspace.createdAt,
-    members: getWorkspaceMembersWithDetails()
+    id: ws.id,
+    name: ws.name,
+    description: ws.description,
+    createdAt: ws.createdAt,
+    members: members.map((m) => ({
+      ...sanitizeUser(m),
+      userId: m.userId || m.id,
+      role: m.role,
+      joinedAt: m.joinedAt
+    }))
   };
   if (includeInviteCode) {
-    base.inviteCode = db.workspace.inviteCode;
+    base.inviteCode = ws.inviteCode;
   }
   return base;
 }
@@ -238,8 +255,22 @@ function signAccessToken(user) {
       tv: user.tokenVersion || 0
     },
     JWT_SECRET,
-    { expiresIn: '24h' }
+    { expiresIn: ACCESS_TTL_SECONDS }
   );
+}
+
+async function issueSession(req, res, user, { familyId = crypto.randomUUID() } = {}) {
+  const accessToken = signAccessToken(user);
+  const refreshToken = generateRefreshToken();
+  const expiresAt = new Date(Date.now() + REFRESH_TTL_SECONDS * 1000);
+  await store.saveRefreshToken({
+    tokenHash: hashRefreshToken(refreshToken),
+    userId: user.id,
+    familyId,
+    expiresAt
+  });
+  setAuthCookies(req, res, { accessToken, refreshToken });
+  return { accessToken, refreshToken };
 }
 
 const server = createServer(app);
@@ -252,38 +283,43 @@ const io = new Server(server, {
   maxHttpBufferSize: 1e6
 });
 
-// Load DB from persistent storage
-let db = loadDb();
+// Optional Redis clients for multi-node Socket.io scaling
+let redisPubClient = null;
+let redisSubClient = null;
 
-let persistTimer = null;
-function persist() {
-  if (persistTimer) {
-    clearTimeout(persistTimer);
-    persistTimer = null;
+async function setupRedisAdapter() {
+  const redisUrl = process.env.REDIS_URL;
+  if (!redisUrl) return false;
+  try {
+    redisPubClient = createClient({ url: redisUrl });
+    redisSubClient = redisPubClient.duplicate();
+    redisPubClient.on('error', (err) => logger.error({ err }, 'Redis pub client error'));
+    redisSubClient.on('error', (err) => logger.error({ err }, 'Redis sub client error'));
+    await Promise.all([redisPubClient.connect(), redisSubClient.connect()]);
+    io.adapter(createAdapter(redisPubClient, redisSubClient));
+    logger.info('Socket.io Redis adapter enabled');
+    return true;
+  } catch (err) {
+    logger.error({ err }, 'Failed to connect Redis adapter; running single-node adapter');
+    redisPubClient = null;
+    redisSubClient = null;
+    return false;
   }
-  saveDb(db);
-}
-
-function schedulePersist(delayMs = 500) {
-  if (persistTimer) return;
-  persistTimer = setTimeout(() => {
-    persistTimer = null;
-    saveDb(db);
-  }, delayMs);
 }
 
 // Active Socket presence map
 const activeSockets = new Map();
 
-function broadcastPresence(roomId = db.workspace.id) {
+function broadcastPresence(roomId = store.getWorkspaceId()) {
   io.to(roomId).emit('presence_update', Array.from(activeSockets.values()));
 }
 
-function broadcastWorkspaceUpdate() {
-  io.to(db.workspace.id).emit('workspace_updated', serializeWorkspace({ includeInviteCode: false }));
+async function broadcastWorkspaceUpdate() {
+  const payload = await serializeWorkspace({ includeInviteCode: false });
+  io.to(store.getWorkspaceId()).emit('workspace_updated', payload);
 }
 
-function logActivity(userId, userName, userRole, action, details, { immediate = true } = {}) {
+async function logActivity(userId, userName, userRole, action, details, { immediate = true } = {}) {
   const newLog = {
     id: `act_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
     timestamp: new Date().toISOString(),
@@ -293,42 +329,28 @@ function logActivity(userId, userName, userRole, action, details, { immediate = 
     action,
     details
   };
-  db.activity.unshift(newLog);
-  if (db.activity.length > MAX_ACTIVITY_ENTRIES) {
-    db.activity.length = MAX_ACTIVITY_ENTRIES;
-  }
-  if (immediate) {
-    persist();
-  } else {
-    schedulePersist();
-  }
-  io.to(db.workspace.id).emit('activity_logged', newLog);
+  await store.addActivity(newLog, { immediate });
+  io.to(store.getWorkspaceId()).emit('activity_logged', newLog);
   return newLog;
 }
 
-function resolveAuthenticatedUser(token) {
+async function resolveAuthenticatedUser(token) {
   if (!token || typeof token !== 'string') return null;
   const decoded = jwt.verify(token, JWT_SECRET);
-  const user = db.users.find((u) => u.id === decoded.userId);
+  const user = await store.findUserById(decoded.userId);
   if (!user) return null;
   if ((decoded.tv || 0) !== (user.tokenVersion || 0)) return null;
   return user;
 }
 
-function isWorkspaceMember(userId) {
-  return db.workspace.members.some((m) => m.userId === userId);
-}
-
-// Auth Verification Middleware (always verifies live user in DB)
-function verifyJwt(req, res, next) {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'Unauthorized: Missing or invalid JWT token' });
+const verifyJwt = asyncHandler(async (req, res, next) => {
+  const token = extractAccessTokenFromRequest(req);
+  if (!token) {
+    return res.status(401).json({ error: 'Unauthorized: Missing authentication token' });
   }
 
-  const token = authHeader.slice(7).trim();
   try {
-    const user = resolveAuthenticatedUser(token);
+    const user = await resolveAuthenticatedUser(token);
     if (!user) {
       return res.status(401).json({ error: 'Unauthorized: Session expired or account no longer exists' });
     }
@@ -338,17 +360,18 @@ function verifyJwt(req, res, next) {
   } catch {
     return res.status(401).json({ error: 'Unauthorized: Invalid or expired JWT token' });
   }
-}
+});
 
-function requireWorkspaceMember(req, res, next) {
+const requireWorkspaceMember = asyncHandler(async (req, res, next) => {
   if (!req.authUser) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
-  if (!isWorkspaceMember(req.authUser.id)) {
+  const member = await store.isWorkspaceMember(req.authUser.id);
+  if (!member) {
     return res.status(403).json({ error: 'Forbidden: Not a member of this workspace' });
   }
   next();
-}
+});
 
 function requirePermission(permission, errorMessage) {
   return (req, res, next) => {
@@ -372,37 +395,20 @@ function disconnectUserSockets(userId, reason = 'removed') {
   }
 }
 
-function addVersionSnapshot(fileId, authorName, commitMessage, content) {
-  if (!db.versions[fileId]) db.versions[fileId] = [];
-  const list = db.versions[fileId];
-  const lastVersion = list.length > 0 ? list[list.length - 1].versionNumber : 0;
-  const snapshot = {
-    id: `v_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
-    versionNumber: lastVersion + 1,
-    timestamp: new Date().toISOString(),
-    authorName,
-    commitMessage,
-    content
-  };
-  list.push(snapshot);
-  if (list.length > MAX_VERSIONS_PER_FILE) {
-    list.splice(0, list.length - MAX_VERSIONS_PER_FILE);
-  }
-  return snapshot;
-}
-
-// ---------------- HEALTH & CAPABILITIES ---------------- //
+// ---------------- HEALTH & READINESS ---------------- //
 
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
     timestamp: new Date().toISOString(),
+    dbBackend: store.backend,
+    redisAdapter: Boolean(redisPubClient?.isOpen),
     sandboxLanguages: getSupportedLanguages(),
     aiConfigured: Boolean(getAiProvider())
   });
 });
 
-app.get('/api/ready', (req, res) => {
+app.get('/api/ready', asyncHandler(async (req, res) => {
   if (isShuttingDown) {
     return res.status(503).json({
       status: 'shutting_down',
@@ -410,32 +416,27 @@ app.get('/api/ready', (req, res) => {
     });
   }
 
-  const dbStatus = getDbStatus();
+  const dbStatus = await store.status();
   const ready = dbStatus.ok;
   return res.status(ready ? 200 : 503).json({
     status: ready ? 'ready' : 'not_ready',
     uptimeSec: Math.floor(process.uptime()),
     db: dbStatus,
+    redisAdapter: Boolean(redisPubClient?.isOpen),
     activeExecutions: getActiveExecutions(),
     sandboxLanguages: getSupportedLanguages(),
     aiConfigured: Boolean(getAiProvider()),
     timestamp: new Date().toISOString()
   });
-});
+}));
 
-// ---------------- AUTHENTICATION ENDPOINTS ---------------- //
+// ---------------- AUTHENTICATION ENDPOINTS (HttpOnly Cookies + Refresh Rotation) ---------------- //
 
-app.post('/api/auth/login', authLimiter, validate(loginSchema), (req, res) => {
+app.post('/api/auth/login', authLimiter, validate(loginSchema), asyncHandler(async (req, res) => {
   const { email, password } = req.validatedBody;
-  const user = db.users.find((u) => u.email.toLowerCase() === email.toLowerCase());
+  const user = await store.findUserByEmail(email);
 
-  if (!user) {
-    verifyPassword(password, DUMMY_PASSWORD_HASH);
-    return res.status(401).json({ error: 'Invalid email or password' });
-  }
-
-  // Explicitly block OAuth-only or passwordless accounts from password login
-  if ((user.authProvider && user.authProvider !== 'local') || !user.passwordHash) {
+  if (!user || (user.authProvider && user.authProvider !== 'local') || !user.passwordHash) {
     verifyPassword(password, DUMMY_PASSWORD_HASH);
     return res.status(401).json({ error: 'Invalid email or password' });
   }
@@ -444,31 +445,31 @@ app.post('/api/auth/login', authLimiter, validate(loginSchema), (req, res) => {
     return res.status(401).json({ error: 'Invalid email or password' });
   }
 
-  const token = signAccessToken(user);
-  const member = isWorkspaceMember(user.id);
+  const { accessToken } = await issueSession(req, res, user);
+  const member = await store.isWorkspaceMember(user.id);
   if (member) {
-    logActivity(user.id, user.name, user.role, 'USER_LOGIN', `${user.name} logged in`);
+    await logActivity(user.id, user.name, user.role, 'USER_LOGIN', `${user.name} logged in`);
   }
 
-  res.json({ token, user: { ...sanitizeUser(user), isMember: member } });
-});
+  res.json({ token: accessToken, user: { ...sanitizeUser(user), isMember: member } });
+}));
 
-app.post('/api/auth/register', authLimiter, validate(registerSchema), (req, res) => {
+app.post('/api/auth/register', authLimiter, validate(registerSchema), asyncHandler(async (req, res) => {
   const { name, email, password, inviteCode } = req.validatedBody;
 
-  if (db.users.some((u) => u.email.toLowerCase() === email.toLowerCase())) {
+  if (await store.findUserByEmail(email)) {
     return res.status(409).json({ error: 'An account with this email already exists' });
   }
 
-  // Never trust client-supplied roles. First user becomes owner; all subsequent users start as least-privilege viewer.
-  const isFirstUser = db.users.length === 0;
+  const isFirstUser = (await store.getUserCount()) === 0;
   const assignedRole = isFirstUser ? 'owner' : 'viewer';
 
   let shouldJoinWorkspace = isFirstUser;
   if (!isFirstUser && inviteCode) {
+    const ws = await store.getWorkspace();
     const validInvite = timingSafeStringEqual(
       inviteCode.toUpperCase(),
-      String(db.workspace.inviteCode || '').toUpperCase()
+      String(ws?.inviteCode || '').toUpperCase()
     );
     if (!validInvite) {
       return res.status(400).json({ error: 'Invalid workspace invite code' });
@@ -498,67 +499,125 @@ app.post('/api/auth/register', authLimiter, validate(registerSchema), (req, res)
     passwordHash: hashPassword(password)
   };
 
-  db.users.push(newUser);
-  if (shouldJoinWorkspace) {
-    db.workspace.members.push({ userId: newUser.id, role: newUser.role, joinedAt: new Date().toISOString() });
-  }
-  persist();
+  await store.createUser(newUser, { joinWorkspace: shouldJoinWorkspace });
+  const { accessToken } = await issueSession(req, res, newUser);
 
-  const token = signAccessToken(newUser);
   if (shouldJoinWorkspace) {
-    logActivity(newUser.id, newUser.name, newUser.role, 'USER_REGISTERED', `Created account "${newUser.name}" (${assignedRole.toUpperCase()})`);
-    broadcastWorkspaceUpdate();
+    await logActivity(newUser.id, newUser.name, newUser.role, 'USER_REGISTERED', `Created account "${newUser.name}" (${assignedRole.toUpperCase()})`);
+    await broadcastWorkspaceUpdate();
   }
 
-  res.status(201).json({ token, user: { ...sanitizeUser(newUser), isMember: shouldJoinWorkspace } });
-});
+  res.status(201).json({ token: accessToken, user: { ...sanitizeUser(newUser), isMember: shouldJoinWorkspace } });
+}));
 
-app.post('/api/auth/logout', verifyJwt, (req, res) => {
-  const user = req.authUser;
-  user.tokenVersion = (user.tokenVersion || 0) + 1;
-  persist();
-  disconnectUserSockets(user.id, 'logout');
+app.post('/api/auth/refresh', authLimiter, asyncHandler(async (req, res) => {
+  const rawRefresh = extractRefreshTokenFromRequest(req);
+  if (!rawRefresh) {
+    clearAuthCookies(req, res);
+    return res.status(401).json({ error: 'Missing refresh token' });
+  }
+
+  const tokenHash = hashRefreshToken(rawRefresh);
+  const record = await store.findRefreshToken(tokenHash);
+  if (!record) {
+    clearAuthCookies(req, res);
+    return res.status(401).json({ error: 'Invalid refresh token' });
+  }
+
+  // Reuse detection: if an already-revoked refresh token is presented, revoke its entire family!
+  if (record.revokedAt) {
+    await store.revokeRefreshFamily(record.familyId);
+    await store.bumpTokenVersion(record.userId);
+    clearAuthCookies(req, res);
+    logger.warn({ userId: record.userId, familyId: record.familyId }, 'Refresh token reuse detected; revoked session family');
+    return res.status(401).json({ error: 'Refresh token reuse detected; please sign in again' });
+  }
+
+  if (new Date(record.expiresAt).getTime() <= Date.now()) {
+    await store.revokeRefreshToken(tokenHash);
+    clearAuthCookies(req, res);
+    return res.status(401).json({ error: 'Refresh token expired' });
+  }
+
+  const user = await store.findUserById(record.userId);
+  if (!user) {
+    await store.revokeRefreshFamily(record.familyId);
+    clearAuthCookies(req, res);
+    return res.status(401).json({ error: 'Account no longer exists' });
+  }
+
+  // Rotate refresh token within the same session family
+  await store.revokeRefreshToken(tokenHash);
+  const { accessToken } = await issueSession(req, res, user, { familyId: record.familyId });
+  const member = await store.isWorkspaceMember(user.id);
+  res.json({ token: accessToken, user: { ...sanitizeUser(user), isMember: member } });
+}));
+
+app.post('/api/auth/logout', asyncHandler(async (req, res) => {
+  const rawRefresh = extractRefreshTokenFromRequest(req);
+  if (rawRefresh) {
+    const record = await store.findRefreshToken(hashRefreshToken(rawRefresh));
+    if (record) {
+      await store.revokeRefreshFamily(record.familyId);
+    }
+  }
+
+  const token = extractAccessTokenFromRequest(req);
+  if (token) {
+    try {
+      const user = await resolveAuthenticatedUser(token);
+      if (user) {
+        await store.bumpTokenVersion(user.id);
+        await store.revokeAllUserRefreshTokens(user.id);
+        disconnectUserSockets(user.id, 'logout');
+      }
+    } catch {
+      // still clear cookies even if access token expired
+    }
+  }
+
+  clearAuthCookies(req, res);
   res.json({ success: true });
-});
+}));
 
-// Fake OAuth endpoint removed — return 501 until real OAuth 2.0/OIDC provider credentials are configured
+// Fake OAuth endpoint removed
 app.post('/api/auth/oauth', authLimiter, (req, res) => {
   res.status(501).json({
     error: 'OAuth authentication is not configured on this server. Please sign in with email and password.'
   });
 });
 
-app.get('/api/auth/me', verifyJwt, (req, res) => {
-  res.json({ user: { ...sanitizeUser(req.authUser), isMember: isWorkspaceMember(req.authUser.id) } });
-});
+app.get('/api/auth/me', verifyJwt, asyncHandler(async (req, res) => {
+  const member = await store.isWorkspaceMember(req.authUser.id);
+  res.json({ user: { ...sanitizeUser(req.authUser), isMember: member } });
+}));
 
 // ---------------- WORKSPACE & MEMBER MANAGEMENT ENDPOINTS ---------------- //
 
-app.get('/api/users', verifyJwt, requireWorkspaceMember, (req, res) => {
-  res.json(getWorkspaceMembersWithDetails());
-});
+app.get('/api/users', verifyJwt, requireWorkspaceMember, asyncHandler(async (req, res) => {
+  const members = await store.getWorkspaceMembers();
+  res.json(members.map(sanitizeUser));
+}));
 
-app.get('/api/workspace', verifyJwt, requireWorkspaceMember, (req, res) => {
+app.get('/api/workspace', verifyJwt, requireWorkspaceMember, asyncHandler(async (req, res) => {
   const canSeeInvite = hasPermission(req.authUser.role, PERMISSIONS.MANAGE_MEMBERS);
-  res.json(serializeWorkspace({ includeInviteCode: canSeeInvite }));
-});
+  res.json(await serializeWorkspace({ includeInviteCode: canSeeInvite }));
+}));
 
-app.post('/api/workspace/join', verifyJwt, validate(joinWorkspaceSchema), (req, res) => {
+app.post('/api/workspace/join', verifyJwt, validate(joinWorkspaceSchema), asyncHandler(async (req, res) => {
   const { inviteCode } = req.validatedBody;
-  const user = req.authUser;
+  const ws = await store.getWorkspace();
 
-  if (!timingSafeStringEqual(inviteCode.toUpperCase(), String(db.workspace.inviteCode || '').toUpperCase())) {
+  if (!timingSafeStringEqual(inviteCode.toUpperCase(), String(ws?.inviteCode || '').toUpperCase())) {
     return res.status(400).json({ error: 'Invalid workspace invite code' });
   }
 
-  if (!isWorkspaceMember(user.id)) {
-    if (user.role !== 'owner') {
-      user.role = 'viewer';
-    }
-    db.workspace.members.push({ userId: user.id, role: user.role, joinedAt: new Date().toISOString() });
-    persist();
-    logActivity(user.id, user.name, user.role, 'INVITE_JOIN', `${user.name} joined workspace via invite code`);
-    broadcastWorkspaceUpdate();
+  const alreadyMember = await store.isWorkspaceMember(req.authUser.id);
+  let user = req.authUser;
+  if (!alreadyMember) {
+    user = await store.addWorkspaceMember(req.authUser.id);
+    await logActivity(user.id, user.name, user.role, 'INVITE_JOIN', `${user.name} joined workspace via invite code`);
+    await broadcastWorkspaceUpdate();
   }
 
   const canSeeInvite = hasPermission(user.role, PERMISSIONS.MANAGE_MEMBERS);
@@ -566,21 +625,20 @@ app.post('/api/workspace/join', verifyJwt, validate(joinWorkspaceSchema), (req, 
     success: true,
     isMember: true,
     user: { ...sanitizeUser(user), isMember: true },
-    workspace: serializeWorkspace({ includeInviteCode: canSeeInvite })
+    workspace: await serializeWorkspace({ includeInviteCode: canSeeInvite })
   });
-});
+}));
 
 app.post(
   '/api/workspace/invite/rotate',
   verifyJwt,
   requireWorkspaceMember,
   requirePermission(PERMISSIONS.MANAGE_MEMBERS, 'Only Owners and Admins can rotate invite codes.'),
-  (req, res) => {
-    db.workspace.inviteCode = generateInviteCode();
-    persist();
-    logActivity(req.authUser.id, req.authUser.name, req.authUser.role, 'INVITE_ROTATED', `${req.authUser.name} rotated the workspace invite code`);
-    res.json({ success: true, inviteCode: db.workspace.inviteCode });
-  }
+  asyncHandler(async (req, res) => {
+    const inviteCode = await store.rotateInviteCode();
+    await logActivity(req.authUser.id, req.authUser.name, req.authUser.role, 'INVITE_ROTATED', `${req.authUser.name} rotated the workspace invite code`);
+    res.json({ success: true, inviteCode });
+  })
 );
 
 app.put(
@@ -589,47 +647,36 @@ app.put(
   requireWorkspaceMember,
   requirePermission(PERMISSIONS.CHANGE_ROLES, 'Permission denied: Only Owners and Admins can update roles.'),
   validate(changeRoleSchema),
-  (req, res) => {
+  asyncHandler(async (req, res) => {
     const { userId } = req.params;
     const { newRole } = req.validatedBody;
     const requester = req.authUser;
 
-    const member = db.workspace.members.find((m) => m.userId === userId);
-    const targetUser = db.users.find((u) => u.id === userId);
-    if (!member || !targetUser) {
+    const targetUser = await store.findUserById(userId);
+    if (!targetUser || !(await store.isWorkspaceMember(userId))) {
       return res.status(404).json({ error: 'Member not found' });
     }
-
     if (requester.id === targetUser.id) {
       return res.status(400).json({ error: 'You cannot change your own role.' });
     }
-
     if (targetUser.role === 'owner') {
       return res.status(403).json({ error: 'The workspace owner role cannot be modified.' });
     }
-
-    // Only Owner can assign or modify Admin roles
     if (requester.role === 'admin' && (targetUser.role === 'admin' || newRole === 'admin')) {
       return res.status(403).json({ error: 'Only the workspace owner can assign or modify Admin roles.' });
     }
 
-    member.role = newRole;
-    targetUser.role = newRole;
-    persist();
-
-    // Update presence cache for active sockets of this user
+    const updated = await store.updateMemberRole(userId, newRole);
     for (const active of activeSockets.values()) {
-      if (active.userId === targetUser.id) {
-        active.userRole = newRole;
-      }
+      if (active.userId === targetUser.id) active.userRole = newRole;
     }
 
-    logActivity(requester.id, requester.name, requester.role, 'ROLE_UPDATED', `Updated ${targetUser.name}'s role to ${newRole.toUpperCase()}`);
+    await logActivity(requester.id, requester.name, requester.role, 'ROLE_UPDATED', `Updated ${targetUser.name}'s role to ${newRole.toUpperCase()}`);
     broadcastPresence();
-    broadcastWorkspaceUpdate();
-    io.to(db.workspace.id).emit('role_updated', { userId: targetUser.id, newRole });
-    return res.json({ success: true, member: { ...sanitizeUser(targetUser), userId: targetUser.id, role: newRole } });
-  }
+    await broadcastWorkspaceUpdate();
+    io.to(store.getWorkspaceId()).emit('role_updated', { userId: targetUser.id, newRole });
+    return res.json({ success: true, member: { ...sanitizeUser(updated), userId: targetUser.id, role: newRole } });
+  })
 );
 
 app.delete(
@@ -637,48 +684,42 @@ app.delete(
   verifyJwt,
   requireWorkspaceMember,
   requirePermission(PERMISSIONS.MANAGE_MEMBERS, 'Permission denied: Only Owners and Admins can remove members.'),
-  (req, res) => {
+  asyncHandler(async (req, res) => {
     const { userId } = req.params;
     const requester = req.authUser;
 
-    const memberIndex = db.workspace.members.findIndex((m) => m.userId === userId);
-    const targetUser = db.users.find((u) => u.id === userId);
-    if (memberIndex === -1 || !targetUser) {
+    const targetUser = await store.findUserById(userId);
+    if (!targetUser || !(await store.isWorkspaceMember(userId))) {
       return res.status(404).json({ error: 'Member not found' });
     }
-
     if (requester.id === targetUser.id) {
       return res.status(400).json({ error: 'You cannot remove yourself from the workspace.' });
     }
-
     if (targetUser.role === 'owner') {
       return res.status(403).json({ error: 'The workspace owner cannot be removed.' });
     }
-
     if (requester.role === 'admin' && targetUser.role === 'admin') {
       return res.status(403).json({ error: 'Only the workspace owner can remove an Admin.' });
     }
 
-    db.workspace.members.splice(memberIndex, 1);
-    targetUser.role = 'viewer';
-    targetUser.tokenVersion = (targetUser.tokenVersion || 0) + 1;
-    // Rotate invite code on removal so the removed user cannot immediately re-join with a cached link
-    db.workspace.inviteCode = generateInviteCode();
-    persist();
+    const result = await store.removeMemberAndRotateInvite(userId);
+    if (!result) {
+      return res.status(404).json({ error: 'Member not found' });
+    }
 
     disconnectUserSockets(targetUser.id, 'removed');
-    logActivity(requester.id, requester.name, requester.role, 'MEMBER_REMOVED', `Removed ${targetUser.name} from workspace and rotated invite code`);
+    await logActivity(requester.id, requester.name, requester.role, 'MEMBER_REMOVED', `Removed ${targetUser.name} from workspace and rotated invite code`);
     broadcastPresence();
-    broadcastWorkspaceUpdate();
-    return res.json({ success: true, removedUserId: targetUser.id, inviteCode: db.workspace.inviteCode });
-  }
+    await broadcastWorkspaceUpdate();
+    return res.json({ success: true, removedUserId: targetUser.id, inviteCode: result.inviteCode });
+  })
 );
 
 // ---------------- NESTED FILE & FOLDER ENDPOINTS ---------------- //
 
-app.get('/api/files', verifyJwt, requireWorkspaceMember, (req, res) => {
-  res.json(db.files);
-});
+app.get('/api/files', verifyJwt, requireWorkspaceMember, asyncHandler(async (req, res) => {
+  res.json(await store.listFiles());
+}));
 
 app.post(
   '/api/files',
@@ -686,20 +727,21 @@ app.post(
   requireWorkspaceMember,
   requirePermission(PERMISSIONS.CREATE_FILE, 'Permission denied: Viewers cannot create files or folders.'),
   validate(createItemSchema),
-  (req, res) => {
+  asyncHandler(async (req, res) => {
     const { name, isFolder, parentId, language, content } = req.validatedBody;
     const creator = req.authUser;
+    const allFiles = await store.listFiles();
 
     let parentItem = null;
     if (parentId) {
-      parentItem = db.files.find((f) => f.id === parentId && f.type === 'folder');
+      parentItem = allFiles.find((f) => f.id === parentId && f.type === 'folder');
       if (!parentItem) {
         return res.status(400).json({ error: 'Target parent folder does not exist.' });
       }
     }
 
     const normalizedParentId = parentItem ? parentItem.id : null;
-    const duplicate = db.files.some(
+    const duplicate = allFiles.some(
       (f) => (f.parentId || null) === normalizedParentId && f.name.toLowerCase() === name.toLowerCase()
     );
     if (duplicate) {
@@ -718,16 +760,13 @@ app.post(
         parentId: normalizedParentId,
         updatedAt: new Date().toISOString()
       };
-
-      db.files.push(newFolder);
-      persist();
-      logActivity(creator.id, creator.name, creator.role, 'FOLDER_CREATED', `Created folder ${name} in ${parentPath || 'root'}`);
-      io.to(db.workspace.id).emit('file_created', newFolder);
+      await store.createFileOrFolder(newFolder);
+      await logActivity(creator.id, creator.name, creator.role, 'FOLDER_CREATED', `Created folder ${name} in ${parentPath || 'root'}`);
+      io.to(store.getWorkspaceId()).emit('file_created', newFolder);
       return res.status(201).json(newFolder);
     }
 
     const detectedLang = language || detectLanguage(name);
-
     let initialContent = content;
     if (initialContent === undefined) {
       if (detectedLang === 'python') {
@@ -743,6 +782,7 @@ app.post(
       }
     }
 
+    const now = new Date().toISOString();
     const newFile = {
       id: `f_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
       name,
@@ -751,17 +791,22 @@ app.post(
       parentId: normalizedParentId,
       language: detectedLang,
       content: initialContent,
-      updatedAt: new Date().toISOString()
+      updatedAt: now
+    };
+    const initialSnapshot = {
+      id: `v_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      versionNumber: 1,
+      timestamp: now,
+      authorName: creator.name,
+      commitMessage: `Initial creation of ${name}`,
+      content: initialContent
     };
 
-    db.files.push(newFile);
-    addVersionSnapshot(newFile.id, creator.name, `Initial creation of ${name}`, newFile.content);
-    persist();
-
-    logActivity(creator.id, creator.name, creator.role, 'FILE_CREATED', `Created file ${name} in ${parentPath || 'root'}`);
-    io.to(db.workspace.id).emit('file_created', newFile);
+    await store.createFileOrFolder(newFile, initialSnapshot);
+    await logActivity(creator.id, creator.name, creator.role, 'FILE_CREATED', `Created file ${name} in ${parentPath || 'root'}`);
+    io.to(store.getWorkspaceId()).emit('file_created', newFile);
     res.status(201).json(newFile);
-  }
+  })
 );
 
 app.put(
@@ -770,15 +815,16 @@ app.put(
   requireWorkspaceMember,
   requirePermission(PERMISSIONS.CREATE_FILE, 'Permission denied: Viewers cannot rename items.'),
   validate(renameItemSchema),
-  (req, res) => {
+  asyncHandler(async (req, res) => {
     const { id } = req.params;
     const { newName } = req.validatedBody;
     const user = req.authUser;
+    const allFiles = await store.listFiles();
 
-    const item = db.files.find((f) => f.id === id);
+    const item = allFiles.find((f) => f.id === id);
     if (!item) return res.status(404).json({ error: 'Item not found' });
 
-    const siblingConflict = db.files.some(
+    const siblingConflict = allFiles.some(
       (f) => f.id !== id && (f.parentId || null) === (item.parentId || null) && f.name.toLowerCase() === newName.toLowerCase()
     );
     if (siblingConflict) {
@@ -789,27 +835,13 @@ app.put(
     const lastSlash = oldPath.lastIndexOf('/');
     const parentPrefix = lastSlash >= 0 ? oldPath.slice(0, lastSlash) : '';
     const newPath = `${parentPrefix}/${newName}`;
+    const lang = item.type === 'file' ? detectLanguage(newName) : null;
 
-    item.name = newName;
-    item.path = newPath;
-    item.updatedAt = new Date().toISOString();
-
-    if (item.type === 'folder') {
-      const oldPrefix = `${oldPath}/`;
-      db.files.forEach((child) => {
-        if (child.path.startsWith(oldPrefix)) {
-          child.path = `${newPath}/${child.path.slice(oldPrefix.length)}`;
-        }
-      });
-    } else {
-      item.language = detectLanguage(newName);
-    }
-
-    persist();
-    logActivity(user.id, user.name, user.role, 'ITEM_RENAMED', `Renamed to ${newName}`);
-    io.to(db.workspace.id).emit('files_reordered', db.files);
-    res.json({ success: true, item, files: db.files });
-  }
+    const result = await store.renameItem(id, newName, newPath, lang);
+    await logActivity(user.id, user.name, user.role, 'ITEM_RENAMED', `Renamed to ${newName}`);
+    io.to(store.getWorkspaceId()).emit('files_reordered', result.files);
+    res.json({ success: true, item: result.item, files: result.files });
+  })
 );
 
 app.put(
@@ -818,33 +850,29 @@ app.put(
   requireWorkspaceMember,
   requirePermission(PERMISSIONS.EDIT_CODE, 'Permission denied: Viewers are read-only.'),
   validate(updateFileSchema),
-  (req, res) => {
+  asyncHandler(async (req, res) => {
     const { id } = req.params;
     const { content, language, commitMessage } = req.validatedBody;
     const user = req.authUser;
 
-    const fileIndex = db.files.findIndex((f) => f.id === id && f.type !== 'folder');
-    if (fileIndex === -1) {
-      return res.status(404).json({ error: 'File not found' });
+    const result = await store.updateFileAndSnapshot(id, {
+      content,
+      language,
+      authorName: user.name,
+      commitMessage
+    });
+    if (!result) return res.status(404).json({ error: 'File not found' });
+
+    // Converge active Yjs doc if REST API updated content
+    const yjsUpdate = yjsManager.syncFromContent(id, content);
+    if (yjsUpdate) {
+      io.to(`yjs:${id}`).emit('yjs_update', { fileId: id, update: yjsUpdate, origin: 'server' });
     }
 
-    db.files[fileIndex].content = content;
-    if (language) db.files[fileIndex].language = language;
-    db.files[fileIndex].updatedAt = new Date().toISOString();
-
-    const nextVersionNum = (db.versions[id]?.length > 0 ? db.versions[id][db.versions[id].length - 1].versionNumber : 0) + 1;
-    const snapshot = addVersionSnapshot(
-      id,
-      user.name,
-      commitMessage || `Updated version ${nextVersionNum}`,
-      content
-    );
-    persist();
-
-    logActivity(user.id, user.name, user.role, 'FILE_SAVED', `Saved ${db.files[fileIndex].name} (v${snapshot.versionNumber})`);
-    io.to(db.workspace.id).emit('file_updated', db.files[fileIndex]);
-    return res.json({ file: db.files[fileIndex], snapshot });
-  }
+    await logActivity(user.id, user.name, user.role, 'FILE_SAVED', `Saved ${result.file.name} (v${result.snapshot.versionNumber})`);
+    io.to(store.getWorkspaceId()).emit('file_updated', result.file);
+    return res.json({ file: result.file, snapshot: result.snapshot });
+  })
 );
 
 app.delete(
@@ -852,43 +880,26 @@ app.delete(
   verifyJwt,
   requireWorkspaceMember,
   requirePermission(PERMISSIONS.DELETE_FILE, 'Permission denied: Only Owners and Admins can delete items.'),
-  (req, res) => {
+  asyncHandler(async (req, res) => {
     const { id } = req.params;
     const user = req.authUser;
 
-    const targetItem = db.files.find((f) => f.id === id);
-    if (!targetItem) return res.status(404).json({ error: 'Item not found' });
+    const result = await store.deleteItemCascade(id);
+    if (!result) return res.status(404).json({ error: 'Item not found' });
 
-    const deletedIds = [id];
-    if (targetItem.type === 'folder') {
-      const folderPrefix = `${targetItem.path}/`;
-      db.files.forEach((item) => {
-        if (item.path.startsWith(folderPrefix)) {
-          deletedIds.push(item.id);
-        }
-      });
+    for (const delId of result.deletedIds) {
+      yjsManager.destroyDoc(delId);
     }
 
-    const deletedSet = new Set(deletedIds);
-    db.files = db.files.filter((f) => !deletedSet.has(f.id));
-
-    // Clean up orphaned versions & comments
-    for (const delId of deletedIds) {
-      delete db.versions[delId];
-      delete db.comments[delId];
-    }
-
-    persist();
-    logActivity(user.id, user.name, user.role, 'ITEM_DELETED', `Deleted ${targetItem.name} (${deletedIds.length} items)`);
-    io.to(db.workspace.id).emit('files_reordered', db.files);
-    res.json({ success: true, deletedIds, files: db.files });
-  }
+    await logActivity(user.id, user.name, user.role, 'ITEM_DELETED', `Deleted ${result.target.name} (${result.deletedIds.length} items)`);
+    io.to(store.getWorkspaceId()).emit('files_reordered', result.files);
+    res.json({ success: true, deletedIds: result.deletedIds, files: result.files });
+  })
 );
 
-app.get('/api/files/:id/versions', verifyJwt, requireWorkspaceMember, (req, res) => {
-  const { id } = req.params;
-  res.json(db.versions[id] || []);
-});
+app.get('/api/files/:id/versions', verifyJwt, requireWorkspaceMember, asyncHandler(async (req, res) => {
+  res.json(await store.listVersions(req.params.id));
+}));
 
 app.post(
   '/api/files/:id/restore',
@@ -896,37 +907,25 @@ app.post(
   requireWorkspaceMember,
   requirePermission(PERMISSIONS.RESTORE_VERSION, 'Permission denied: Viewers cannot restore versions.'),
   validate(restoreVersionSchema),
-  (req, res) => {
+  asyncHandler(async (req, res) => {
     const { id } = req.params;
     const { versionId } = req.validatedBody;
     const user = req.authUser;
 
-    const snapshots = db.versions[id] || [];
-    const snapshot = snapshots.find((s) => s.id === versionId);
-    const fileIndex = db.files.findIndex((f) => f.id === id && f.type !== 'folder');
-
-    if (!snapshot || fileIndex === -1) {
+    const result = await store.restoreVersion(id, versionId, user.name);
+    if (!result) {
       return res.status(404).json({ error: 'File or version snapshot not found' });
     }
 
-    // Create a non-destructive backup snapshot of current content before restoring
-    if (db.files[fileIndex].content !== snapshot.content) {
-      addVersionSnapshot(
-        id,
-        user.name,
-        `Backup before restoring to v${snapshot.versionNumber}`,
-        db.files[fileIndex].content
-      );
+    const yjsUpdate = yjsManager.syncFromContent(id, result.file.content);
+    if (yjsUpdate) {
+      io.to(`yjs:${id}`).emit('yjs_update', { fileId: id, update: yjsUpdate, origin: 'server' });
     }
 
-    db.files[fileIndex].content = snapshot.content;
-    db.files[fileIndex].updatedAt = new Date().toISOString();
-    persist();
-
-    logActivity(user.id, user.name, user.role, 'VERSION_RESTORED', `Restored ${db.files[fileIndex].name} to version ${snapshot.versionNumber}`);
-    io.to(db.workspace.id).emit('file_updated', db.files[fileIndex]);
-    return res.json({ success: true, file: db.files[fileIndex], versions: db.versions[id] });
-  }
+    await logActivity(user.id, user.name, user.role, 'VERSION_RESTORED', `Restored ${result.file.name} to version ${result.snapshot.versionNumber}`);
+    io.to(store.getWorkspaceId()).emit('file_updated', result.file);
+    return res.json({ success: true, file: result.file, versions: result.versions });
+  })
 );
 
 // ---------------- SANDBOXED CODE EXECUTION ENGINE ---------------- //
@@ -938,14 +937,14 @@ app.post(
   requirePermission(PERMISSIONS.EDIT_CODE, 'Permission denied: Viewers cannot execute code.'),
   executeLimiter,
   validate(executeSchema),
-  async (req, res) => {
+  asyncHandler(async (req, res) => {
     const { code, language, filename } = req.validatedBody;
     const user = req.authUser;
     const lang = (language || detectLanguage(filename)).toLowerCase();
 
     const result = await runInSandbox({ code, language: lang });
     if (result.status === 200) {
-      logActivity(user.id, user.name, user.role, 'CODE_EXECUTED', `Executed ${lang} script in sandbox (${result.durationMs}ms)`);
+      await logActivity(user.id, user.name, user.role, 'CODE_EXECUTED', `Executed ${lang} script in sandbox (${result.durationMs}ms)`);
     }
 
     return res.status(result.status).json({
@@ -953,14 +952,14 @@ app.post(
       error: result.error,
       durationMs: result.durationMs
     });
-  }
+  })
 );
 
 // ---------------- CHAT & COMMENTS ENDPOINTS ---------------- //
 
-app.get('/api/chat', verifyJwt, requireWorkspaceMember, (req, res) => {
-  res.json(db.chat.slice(-200));
-});
+app.get('/api/chat', verifyJwt, requireWorkspaceMember, asyncHandler(async (req, res) => {
+  res.json(await store.listChat(200));
+}));
 
 app.post(
   '/api/chat',
@@ -968,7 +967,7 @@ app.post(
   requireWorkspaceMember,
   requirePermission(PERMISSIONS.SEND_CHAT, 'Permission denied: Chat disabled for your role.'),
   validate(chatSchema),
-  (req, res) => {
+  asyncHandler(async (req, res) => {
     const { text, codeSnippet } = req.validatedBody;
     const user = req.authUser;
 
@@ -983,19 +982,15 @@ app.post(
       codeSnippet: codeSnippet || null
     };
 
-    db.chat.push(msg);
-    if (db.chat.length > 500) {
-      db.chat.splice(0, db.chat.length - 500);
-    }
-    persist();
-    io.to(db.workspace.id).emit('chat_message', msg);
+    await store.addChatMessage(msg);
+    io.to(store.getWorkspaceId()).emit('chat_message', msg);
     res.status(201).json(msg);
-  }
+  })
 );
 
-app.get('/api/comments/:fileId', verifyJwt, requireWorkspaceMember, (req, res) => {
-  res.json(db.comments[req.params.fileId] || []);
-});
+app.get('/api/comments/:fileId', verifyJwt, requireWorkspaceMember, asyncHandler(async (req, res) => {
+  res.json(await store.listComments(req.params.fileId));
+}));
 
 app.post(
   '/api/comments/:fileId',
@@ -1003,16 +998,16 @@ app.post(
   requireWorkspaceMember,
   requirePermission(PERMISSIONS.ADD_COMMENTS, 'Permission denied: You cannot add comments.'),
   validate(commentSchema),
-  (req, res) => {
+  asyncHandler(async (req, res) => {
     const { fileId } = req.params;
     const { line, text } = req.validatedBody;
     const user = req.authUser;
 
-    if (!db.files.some((f) => f.id === fileId && f.type !== 'folder')) {
+    const file = await store.getFileById(fileId);
+    if (!file || file.type === 'folder') {
       return res.status(404).json({ error: 'File not found' });
     }
 
-    if (!db.comments[fileId]) db.comments[fileId] = [];
     const newComment = {
       id: `c_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
       line,
@@ -1024,11 +1019,10 @@ app.post(
       timestamp: new Date().toISOString()
     };
 
-    db.comments[fileId].push(newComment);
-    persist();
-    io.to(db.workspace.id).emit('comment_added', { fileId, comment: newComment });
+    await store.addComment(fileId, newComment);
+    io.to(store.getWorkspaceId()).emit('comment_added', { fileId, comment: newComment });
     res.status(201).json(newComment);
-  }
+  })
 );
 
 app.patch(
@@ -1037,13 +1031,12 @@ app.patch(
   requireWorkspaceMember,
   requirePermission(PERMISSIONS.ADD_COMMENTS, 'Permission denied: You cannot update comments.'),
   validate(updateCommentSchema),
-  (req, res) => {
+  asyncHandler(async (req, res) => {
     const { fileId, commentId } = req.params;
     const { resolved, text } = req.validatedBody;
     const user = req.authUser;
 
-    const list = db.comments[fileId] || [];
-    const comment = list.find((c) => c.id === commentId);
+    const comment = await store.findComment(fileId, commentId);
     if (!comment) return res.status(404).json({ error: 'Comment not found' });
 
     if (text !== undefined) {
@@ -1052,52 +1045,42 @@ app.patch(
       if (!isAuthor && !isPrivileged) {
         return res.status(403).json({ error: 'Only the author or an Admin/Owner can edit this comment.' });
       }
-      comment.text = text;
     }
 
-    if (resolved !== undefined) {
-      comment.resolved = resolved;
-    }
-
-    persist();
-    io.to(db.workspace.id).emit('comment_updated', { fileId, comment });
-    res.json(comment);
-  }
+    const updated = await store.updateComment(fileId, commentId, { text, resolved });
+    io.to(store.getWorkspaceId()).emit('comment_updated', { fileId, comment: updated });
+    res.json(updated);
+  })
 );
 
 app.delete(
   '/api/comments/:fileId/:commentId',
   verifyJwt,
   requireWorkspaceMember,
-  (req, res) => {
+  asyncHandler(async (req, res) => {
     const { fileId, commentId } = req.params;
     const user = req.authUser;
 
-    const list = db.comments[fileId] || [];
-    const idx = list.findIndex((c) => c.id === commentId);
-    if (idx === -1) return res.status(404).json({ error: 'Comment not found' });
+    const comment = await store.findComment(fileId, commentId);
+    if (!comment) return res.status(404).json({ error: 'Comment not found' });
 
-    const comment = list[idx];
     const isAuthor = comment.authorId && comment.authorId === user.id;
     const isPrivileged = user.role === 'owner' || user.role === 'admin';
     if (!isAuthor && !isPrivileged) {
       return res.status(403).json({ error: 'Only the author or an Admin/Owner can delete this comment.' });
     }
 
-    list.splice(idx, 1);
-    persist();
-    io.to(db.workspace.id).emit('comment_deleted', { fileId, commentId });
+    await store.deleteComment(fileId, commentId);
+    io.to(store.getWorkspaceId()).emit('comment_deleted', { fileId, commentId });
     res.json({ success: true, commentId });
-  }
+  })
 );
 
-app.get('/api/activity', verifyJwt, requireWorkspaceMember, (req, res) => {
+app.get('/api/activity', verifyJwt, requireWorkspaceMember, asyncHandler(async (req, res) => {
   const requested = Number(req.query.limit);
-  const limit = Number.isFinite(requested) && requested > 0
-    ? Math.min(Math.floor(requested), MAX_ACTIVITY_ENTRIES)
-    : 100;
-  res.json(db.activity.slice(0, limit));
-});
+  const limit = Number.isFinite(requested) && requested > 0 ? Math.min(Math.floor(requested), 500) : 100;
+  res.json(await store.listActivity(limit));
+}));
 
 // ---------------- AI ASSISTANT ENDPOINTS ---------------- //
 
@@ -1108,7 +1091,7 @@ app.post(
   requirePermission(PERMISSIONS.USE_AI, 'Permission denied: Viewers cannot use the AI assistant.'),
   aiLimiter,
   validate(aiExplainSchema),
-  async (req, res) => {
+  asyncHandler(async (req, res) => {
     const { code, language } = req.validatedBody;
     try {
       const explanation = await generateCompletion({
@@ -1119,7 +1102,7 @@ app.post(
     } catch (err) {
       res.status(err.status || 502).json({ error: err.message });
     }
-  }
+  })
 );
 
 app.post(
@@ -1129,7 +1112,7 @@ app.post(
   requirePermission(PERMISSIONS.USE_AI, 'Permission denied: Viewers cannot use the AI assistant.'),
   aiLimiter,
   validate(aiGenerateSchema),
-  async (req, res) => {
+  asyncHandler(async (req, res) => {
     const { prompt, language } = req.validatedBody;
     try {
       const generatedCode = await generateCompletion({
@@ -1140,7 +1123,7 @@ app.post(
     } catch (err) {
       res.status(err.status || 502).json({ error: err.message });
     }
-  }
+  })
 );
 
 app.post(
@@ -1150,7 +1133,7 @@ app.post(
   requirePermission(PERMISSIONS.USE_AI, 'Permission denied: Viewers cannot use the AI assistant.'),
   aiLimiter,
   validate(aiRefactorSchema),
-  async (req, res) => {
+  asyncHandler(async (req, res) => {
     const { code, language } = req.validatedBody;
     try {
       const raw = await generateCompletion({
@@ -1174,7 +1157,7 @@ app.post(
     } catch (err) {
       res.status(err.status || 502).json({ error: err.message });
     }
-  }
+  })
 );
 
 app.post(
@@ -1184,7 +1167,7 @@ app.post(
   requirePermission(PERMISSIONS.USE_AI, 'Permission denied: Viewers cannot use the AI assistant.'),
   aiLimiter,
   validate(aiChatSchema),
-  async (req, res) => {
+  asyncHandler(async (req, res) => {
     const { message, activeFile, code } = req.validatedBody;
     try {
       const contextBlock = code ? `\n\nActive file (${activeFile || 'untitled'}):\n\`\`\`\n${code.slice(0, 12000)}\n\`\`\`` : '';
@@ -1196,7 +1179,7 @@ app.post(
     } catch (err) {
       res.status(err.status || 502).json({ error: err.message });
     }
-  }
+  })
 );
 
 // API 404 handler
@@ -1224,24 +1207,25 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: IS_PROD ? 'Internal server error' : (err?.message || 'Internal server error') });
 });
 
-// ---------------- AUTHENTICATED WEBSOCKET HANDLING ---------------- //
+// ---------------- AUTHENTICATED WEBSOCKET + YJS CRDT HANDLING ---------------- //
 
-io.use((socket, next) => {
-  const token = socket.handshake.auth?.token;
+io.use(async (socket, next) => {
+  const cookies = parseCookies(socket.handshake.headers?.cookie);
+  const token = socket.handshake.auth?.token || cookies[ACCESS_COOKIE];
   if (!token) {
     return next(new Error('Unauthorized: Missing authentication token'));
   }
 
   try {
-    const user = resolveAuthenticatedUser(token);
+    const user = await resolveAuthenticatedUser(token);
     if (!user) {
       return next(new Error('Unauthorized: Invalid or expired session'));
     }
-    if (!isWorkspaceMember(user.id)) {
+    if (!(await store.isWorkspaceMember(user.id))) {
       return next(new Error('Forbidden: Not a member of this workspace'));
     }
     socket.data.userId = user.id;
-    socket.data.workspaceId = db.workspace.id;
+    socket.data.workspaceId = store.getWorkspaceId();
     next();
   } catch {
     return next(new Error('Unauthorized: Invalid authentication token'));
@@ -1250,11 +1234,11 @@ io.use((socket, next) => {
 
 io.on('connection', (socket) => {
   const roomId = socket.data.workspaceId;
-  const getSocketUser = () => db.users.find((u) => u.id === socket.data.userId);
+  const getSocketUser = () => store.findUserById(socket.data.userId);
 
-  socket.on('join_workspace', () => {
-    const user = getSocketUser();
-    if (!user || !isWorkspaceMember(user.id)) {
+  socket.on('join_workspace', async () => {
+    const user = await getSocketUser();
+    if (!user || !(await store.isWorkspaceMember(user.id))) {
       socket.disconnect(true);
       return;
     }
@@ -1270,12 +1254,58 @@ io.on('connection', (socket) => {
       cursor: { line: 1, column: 1 }
     });
 
-    logActivity(user.id, user.name, user.role, 'USER_JOINED', `${user.name} joined workspace`, { immediate: false });
+    await logActivity(user.id, user.name, user.role, 'USER_JOINED', `${user.name} joined workspace`, { immediate: false });
     broadcastPresence(roomId);
   });
 
-  socket.on('code_change', (payload) => {
-    const user = getSocketUser();
+  // --- Yjs CRDT events ---
+  socket.on('yjs_join', async ({ fileId } = {}) => {
+    if (typeof fileId !== 'string' || !fileId) return;
+    const user = await getSocketUser();
+    if (!user || !(await store.isWorkspaceMember(user.id))) return;
+
+    const state = await yjsManager.getStateUpdate(fileId);
+    if (!state) return;
+    socket.join(`yjs:${fileId}`);
+    socket.emit('yjs_sync_state', { fileId, state });
+  });
+
+  socket.on('yjs_leave', ({ fileId } = {}) => {
+    if (typeof fileId !== 'string' || !fileId) return;
+    socket.leave(`yjs:${fileId}`);
+  });
+
+  socket.on('yjs_update', async ({ fileId, update } = {}) => {
+    if (typeof fileId !== 'string' || !fileId) return;
+    const user = await getSocketUser();
+    if (!user || !hasPermission(user.role, PERMISSIONS.EDIT_CODE)) {
+      socket.emit('error_event', { error: 'Permission denied: Read-only role cannot edit code.' });
+      return;
+    }
+
+    const applied = await yjsManager.applyClientUpdate(fileId, update);
+    if (!applied) return;
+    socket.broadcast.to(`yjs:${fileId}`).emit('yjs_update', {
+      fileId,
+      update: applied,
+      userId: user.id
+    });
+  });
+
+  socket.on('yjs_awareness', async ({ fileId, update } = {}) => {
+    if (typeof fileId !== 'string' || !fileId || !update) return;
+    const user = await getSocketUser();
+    if (!user) return;
+    socket.broadcast.to(`yjs:${fileId}`).emit('yjs_awareness', {
+      fileId,
+      update,
+      userId: user.id
+    });
+  });
+
+  // --- Legacy full-file code_change kept guarded & synced with Yjs ---
+  socket.on('code_change', async (payload) => {
+    const user = await getSocketUser();
     if (!user || !hasPermission(user.role, PERMISSIONS.EDIT_CODE)) {
       socket.emit('error_event', { error: 'Permission denied: Read-only role cannot edit code.' });
       return;
@@ -1286,12 +1316,13 @@ io.on('connection', (socket) => {
       return;
     }
 
-    const file = db.files.find((f) => f.id === fileId && f.type !== 'folder');
+    const file = await store.updateFileContentSilent(fileId, content);
     if (!file) return;
 
-    file.content = content;
-    file.updatedAt = new Date().toISOString();
-    schedulePersist(500);
+    const yjsUpdate = yjsManager.syncFromContent(fileId, content);
+    if (yjsUpdate) {
+      socket.broadcast.to(`yjs:${fileId}`).emit('yjs_update', { fileId, update: yjsUpdate, origin: 'legacy' });
+    }
 
     socket.broadcast.to(roomId).emit('code_sync', {
       fileId,
@@ -1301,8 +1332,8 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('cursor_move', (payload) => {
-    const user = getSocketUser();
+  socket.on('cursor_move', async (payload) => {
+    const user = await getSocketUser();
     const active = activeSockets.get(socket.id);
     if (!user || !active) return;
 
@@ -1323,8 +1354,8 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('chat_send', (payload) => {
-    const user = getSocketUser();
+  socket.on('chat_send', async (payload) => {
+    const user = await getSocketUser();
     if (!user || !hasPermission(user.role, PERMISSIONS.SEND_CHAT)) {
       socket.emit('error_event', { error: 'Permission denied: Chat disabled for your role.' });
       return;
@@ -1344,18 +1375,14 @@ io.on('connection', (socket) => {
       codeSnippet: parsed.data.codeSnippet || null
     };
 
-    db.chat.push(msg);
-    if (db.chat.length > 500) {
-      db.chat.splice(0, db.chat.length - 500);
-    }
-    persist();
+    await store.addChatMessage(msg);
     io.to(roomId).emit('chat_message', msg);
   });
 
-  socket.on('disconnect', () => {
+  socket.on('disconnect', async () => {
     const active = activeSockets.get(socket.id);
     if (active) {
-      logActivity(active.userId, active.userName, active.userRole, 'USER_LEFT', `${active.userName} disconnected`, { immediate: false });
+      await logActivity(active.userId, active.userName, active.userRole, 'USER_LEFT', `${active.userName} disconnected`, { immediate: false });
       activeSockets.delete(socket.id);
       io.to(roomId).emit('cursor_removed', { userId: active.userId });
       broadcastPresence(roomId);
@@ -1364,31 +1391,50 @@ io.on('connection', (socket) => {
 });
 
 // Graceful shutdown
-function shutdown(signal) {
+async function shutdown(signal) {
+  if (isShuttingDown) return;
   isShuttingDown = true;
-  logger.info({ signal }, 'Flushing DB and shutting down gracefully');
-  if (persistTimer) {
-    clearTimeout(persistTimer);
-    persistTimer = null;
+  logger.info({ signal }, 'Flushing Yjs docs and store, shutting down gracefully');
+
+  const forceExit = setTimeout(() => process.exit(1), 5000);
+  forceExit.unref();
+
+  try {
+    await yjsManager.flushAll();
+    io.close();
+    await new Promise((resolve) => server.close(resolve));
+    if (redisPubClient) await redisPubClient.quit().catch(() => {});
+    if (redisSubClient) await redisSubClient.quit().catch(() => {});
+    await store.close();
+    clearTimeout(forceExit);
+    process.exit(0);
+  } catch (err) {
+    logger.error({ err }, 'Error during graceful shutdown');
+    process.exit(1);
   }
-  saveDb(db);
-  io.close(() => {
-    server.close(() => {
-      process.exit(0);
-    });
-  });
-  setTimeout(() => process.exit(1), 5000).unref();
 }
 
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
 
-const PORT = Number(process.env.PORT) || 5000;
-server.listen(PORT, () => {
-  logger.info({
-    port: PORT,
-    allowedOrigins: ALLOWED_ORIGINS,
-    sandboxDocker: String(process.env.SANDBOX_DOCKER ?? 'true'),
-    aiProvider: getAiProvider()?.provider || null
-  }, 'Collab IDE server listening');
+// Bootstrap store + optional Redis adapter + HTTP server
+async function start() {
+  await store.init();
+  await setupRedisAdapter();
+  const PORT = Number(process.env.PORT) || 5000;
+  server.listen(PORT, () => {
+    logger.info({
+      port: PORT,
+      dbBackend: store.backend,
+      redisAdapter: Boolean(redisPubClient?.isOpen),
+      allowedOrigins: ALLOWED_ORIGINS,
+      sandboxDocker: String(process.env.SANDBOX_DOCKER ?? 'true'),
+      aiProvider: getAiProvider()?.provider || null
+    }, 'Collab IDE server listening');
+  });
+}
+
+start().catch((err) => {
+  logger.fatal({ err }, 'Failed to start Collab IDE server');
+  process.exit(1);
 });

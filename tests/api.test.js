@@ -45,6 +45,8 @@ function startServer({ port, dataDir, extraEnv = {} }) {
       LOG_LEVEL: 'silent',
       ALLOWED_ORIGINS: 'http://localhost:5173',
       SANDBOX_DOCKER: 'false',
+      DATABASE_URL: '',
+      REDIS_URL: '',
       ...extraEnv
     },
     stdio: ['ignore', 'pipe', 'pipe']
@@ -451,5 +453,167 @@ describe('Passwordless legacy account rejection', () => {
       await stopServer(srv);
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('HttpOnly cookies, refresh token rotation, and Yjs CRDT sync', () => {
+  let tmpDir;
+  let port;
+  let baseUrl;
+  let srv;
+
+  before(async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'collab-ide-p3-'));
+    port = await getFreePort();
+    baseUrl = `http://127.0.0.1:${port}`;
+    srv = startServer({ port, dataDir: tmpDir });
+    await waitForReady(baseUrl);
+  });
+
+  after(async () => {
+    await stopServer(srv);
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function extractCookies(headers) {
+    const raw = headers.getSetCookie ? headers.getSetCookie() : [];
+    const jar = {};
+    for (const entry of raw) {
+      const pair = entry.split(';')[0];
+      const eq = pair.indexOf('=');
+      if (eq > 0) jar[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
+    }
+    return { jar, raw };
+  }
+
+  it('issues HttpOnly access & refresh cookies, rotates refresh tokens, and detects reuse', async () => {
+    const reg = await apiRequest(baseUrl, '/api/auth/register', {
+      method: 'POST',
+      body: { name: 'Cookie Owner', email: 'cookie@test.com', password: 'Password123!' }
+    });
+    assert.equal(reg.status, 201);
+    const { jar: jar1, raw: raw1 } = extractCookies(reg.headers);
+    assert.ok(jar1.collab_access, 'missing collab_access cookie');
+    assert.ok(jar1.collab_refresh, 'missing collab_refresh cookie');
+    assert.ok(raw1.every((c) => /HttpOnly/i.test(c)), 'cookies must be HttpOnly');
+    assert.ok(raw1.every((c) => /SameSite=Lax/i.test(c)), 'cookies must be SameSite=Lax');
+
+    // Cookie-only /api/auth/me succeeds without Authorization header
+    const me = await apiRequest(baseUrl, '/api/auth/me', {
+      headers: { Cookie: `collab_access=${jar1.collab_access}` }
+    });
+    assert.equal(me.status, 200);
+    assert.equal(me.json.user.email, 'cookie@test.com');
+
+    // Rotate refresh token
+    const refreshed = await apiRequest(baseUrl, '/api/auth/refresh', {
+      method: 'POST',
+      headers: { Cookie: `collab_refresh=${jar1.collab_refresh}` }
+    });
+    assert.equal(refreshed.status, 200);
+    const { jar: jar2 } = extractCookies(refreshed.headers);
+    assert.ok(jar2.collab_refresh && jar2.collab_refresh !== jar1.collab_refresh, 'refresh token must rotate');
+
+    // Reusing the old refresh token triggers reuse detection and revokes the whole family
+    const reuse = await apiRequest(baseUrl, '/api/auth/refresh', {
+      method: 'POST',
+      headers: { Cookie: `collab_refresh=${jar1.collab_refresh}` }
+    });
+    assert.equal(reuse.status, 401);
+
+    const afterRevoke = await apiRequest(baseUrl, '/api/auth/refresh', {
+      method: 'POST',
+      headers: { Cookie: `collab_refresh=${jar2.collab_refresh}` }
+    });
+    assert.equal(afterRevoke.status, 401, 'new token in compromised family must also be revoked');
+  });
+
+  it('merges concurrent Yjs CRDT edits from two editors without clobbering and blocks viewers', async () => {
+    const Y = await import('yjs');
+
+    const login = await apiRequest(baseUrl, '/api/auth/login', {
+      method: 'POST',
+      body: { email: 'cookie@test.com', password: 'Password123!' }
+    });
+    const { jar: ownerJar } = extractCookies(login.headers);
+    const ws = await apiRequest(baseUrl, '/api/workspace', {
+      headers: { Cookie: `collab_access=${ownerJar.collab_access}` }
+    });
+    const inviteCode = ws.json.inviteCode;
+
+    const viewerReg = await apiRequest(baseUrl, '/api/auth/register', {
+      method: 'POST',
+      body: { name: 'Viewer', email: 'v@test.com', password: 'Password123!', inviteCode }
+    });
+    const { jar: viewerJar } = extractCookies(viewerReg.headers);
+
+    const file = await apiRequest(baseUrl, '/api/files', {
+      method: 'POST',
+      headers: { Cookie: `collab_access=${ownerJar.collab_access}` },
+      body: { name: 'crdt.txt', content: 'HELLO WORLD' }
+    });
+    assert.equal(file.status, 201);
+    const fileId = file.json.id;
+
+    const makeCookieSocket = (accessCookie) => io(baseUrl, {
+      transports: ['websocket'],
+      extraHeaders: { Cookie: `collab_access=${accessCookie}` }
+    });
+
+    const s1 = makeCookieSocket(ownerJar.collab_access);
+    const s2 = makeCookieSocket(ownerJar.collab_access);
+    const sv = makeCookieSocket(viewerJar.collab_access);
+
+    await Promise.all([s1, s2, sv].map((s) => new Promise((res, rej) => {
+      s.on('connect', () => { s.emit('join_workspace'); res(); });
+      s.on('connect_error', rej);
+    })));
+
+    const doc1 = new Y.Doc();
+    const doc2 = new Y.Doc();
+    const syncAndJoin = (sock, doc) => new Promise((resolve) => {
+      sock.once('yjs_sync_state', ({ state }) => {
+        Y.applyUpdate(doc, new Uint8Array(state), 'remote');
+        resolve();
+      });
+      sock.emit('yjs_join', { fileId });
+    });
+
+    await Promise.all([syncAndJoin(s1, doc1), syncAndJoin(s2, doc2)]);
+
+    const gotOn1 = new Promise((r) => s1.once('yjs_update', ({ update }) => { Y.applyUpdate(doc1, new Uint8Array(update), 'remote'); r(); }));
+    const gotOn2 = new Promise((r) => s2.once('yjs_update', ({ update }) => { Y.applyUpdate(doc2, new Uint8Array(update), 'remote'); r(); }));
+
+    let upd1;
+    let upd2;
+    doc1.once('update', (u) => { upd1 = u; });
+    doc2.once('update', (u) => { upd2 = u; });
+    doc1.getText('monaco').insert(0, 'A:');
+    doc2.getText('monaco').insert(doc2.getText('monaco').length, ':B');
+
+    s1.emit('yjs_update', { fileId, update: upd1 });
+    s2.emit('yjs_update', { fileId, update: upd2 });
+    await Promise.all([gotOn1, gotOn2]);
+
+    assert.equal(doc1.getText('monaco').toString(), 'A:HELLO WORLD:B');
+    assert.equal(doc2.getText('monaco').toString(), 'A:HELLO WORLD:B');
+
+    // Viewer cannot apply yjs_update
+    const viewerErr = new Promise((resolve) => sv.once('error_event', resolve));
+    const vDoc = new Y.Doc();
+    await syncAndJoin(sv, vDoc);
+    let vUpd;
+    vDoc.once('update', (u) => { vUpd = u; });
+    vDoc.getText('monaco').insert(0, 'HACKED-');
+    sv.emit('yjs_update', { fileId, update: vUpd });
+    const err = await viewerErr;
+    assert.match(err.error, /Permission denied/i);
+
+    s1.disconnect();
+    s2.disconnect();
+    sv.disconnect();
+    doc1.destroy();
+    doc2.destroy();
+    vDoc.destroy();
   });
 });

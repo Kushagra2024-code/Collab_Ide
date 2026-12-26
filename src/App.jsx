@@ -22,7 +22,7 @@ import QuickSearchModal from './components/search/QuickSearchModal';
 import InviteModal from './components/invite/InviteModal';
 
 function WorkspaceShell() {
-  const { token, isMember, isAuthChecking, authError } = useAuth();
+  const { isAuthenticated, isMember, isAuthChecking, authError } = useAuth();
   const { workspaceNotice, setWorkspaceNotice, joinWorkspace } = useWorkspace();
 
   const [isAuthOpen, setIsAuthOpen] = useState(false);
@@ -45,12 +45,12 @@ function WorkspaceShell() {
     const handleKeyDown = (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        if (token && isMember) setIsSearchOpen((prev) => !prev);
+        if (isAuthenticated && isMember) setIsSearchOpen((prev) => !prev);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [token, isMember]);
+  }, [isAuthenticated, isMember]);
 
   const handleJoinSubmit = async (e) => {
     e.preventDefault();
@@ -98,7 +98,7 @@ function WorkspaceShell() {
         <div className="flex-1 flex items-center justify-center text-xs text-gray-400">
           Verifying session...
         </div>
-      ) : !token ? (
+      ) : !isAuthenticated ? (
         <div className="flex-1 flex items-center justify-center p-6 bg-dark-900">
           <div className="max-w-md w-full bg-dark-800 border border-gray-700 rounded-2xl p-6 text-center space-y-4 shadow-2xl">
             <div className="w-12 h-12 rounded-2xl bg-brand-600/20 border border-brand-500/30 mx-auto flex items-center justify-center text-brand-400">
@@ -183,7 +183,7 @@ function WorkspaceShell() {
       )}
 
       {/* Modals */}
-      {token && isMember && (
+      {isAuthenticated && isMember && (
         <>
           <MemberManagementModal />
           <ActivityLogModal />

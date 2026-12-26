@@ -72,3 +72,26 @@
 .animate-pulse-glow {
   animation: pulseGlow 2s infinite ease-in-out;
 }
+
+/* Yjs CRDT Live Remote Cursor & Selection Styles */
+.yRemoteSelection {
+  background-color: rgba(139, 92, 246, 0.3);
+}
+
+.yRemoteSelectionHead {
+  position: absolute;
+  border-left: 2px solid #8b5cf6;
+  border-top: 2px solid #8b5cf6;
+  border-bottom: 2px solid #8b5cf6;
+  height: 100%;
+  box-sizing: border-box;
+}
+
+.yRemoteSelectionHead::after {
+  position: absolute;
+  content: ' ';
+  border: 3px solid #8b5cf6;
+  border-radius: 4px;
+  left: -4px;
+  top: -5px;
+}

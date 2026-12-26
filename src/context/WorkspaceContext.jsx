@@ -7,7 +7,7 @@ import { PERMISSIONS } from '../utils/rbacPermissions';
 const WorkspaceContext = createContext();
 
 export function WorkspaceProvider({ children }) {
-  const { currentUser, token, isMember, authFetch, can, markMemberStatus, updateCurrentUserRole, clearSession } = useAuth();
+  const { currentUser, isAuthenticated, isMember, authFetch, can, markMemberStatus, updateCurrentUserRole, clearSession } = useAuth();
 
   const [socket, setSocket] = useState(null);
   const [workspace, setWorkspace] = useState(null);
@@ -69,7 +69,7 @@ export function WorkspaceProvider({ children }) {
 
   // Process pending invite code after authenticating
   useEffect(() => {
-    if (!token || isMember) return;
+    if (!isAuthenticated || isMember) return;
     const pendingInvite = sessionStorage.getItem('pending_invite_code');
     if (!pendingInvite) return;
 
@@ -79,11 +79,11 @@ export function WorkspaceProvider({ children }) {
         setWorkspaceNotice({ type: 'error', text: res.error });
       }
     });
-  }, [token, isMember, joinWorkspace]);
+  }, [isAuthenticated, isMember, joinWorkspace]);
 
   // Fetch initial workspace data only when authenticated AND a workspace member
   useEffect(() => {
-    if (!token || !isMember) {
+    if (!isAuthenticated || !isMember) {
       setWorkspace(null);
       setFiles([]);
       setActiveFileId(null);
@@ -138,17 +138,17 @@ export function WorkspaceProvider({ children }) {
     return () => {
       cancelled = true;
     };
-  }, [token, isMember, authFetch, clearSession, markMemberStatus]);
+  }, [isAuthenticated, isMember, authFetch, clearSession, markMemberStatus]);
 
-  // Initialize Authenticated Socket Connection (members only)
+  // Initialize Authenticated Socket Connection (HttpOnly cookies sent via withCredentials)
   useEffect(() => {
-    if (!token || !isMember) {
+    if (!isAuthenticated || !isMember) {
       setSocket(null);
       return;
     }
 
     const newSocket = io(SOCKET_URL, {
-      auth: { token },
+      withCredentials: true,
       transports: ['websocket', 'polling']
     });
 
@@ -256,7 +256,7 @@ export function WorkspaceProvider({ children }) {
     return () => {
       newSocket.disconnect();
     };
-  }, [token, currentUser.id, updateCurrentUserRole, clearSession]);
+  }, [isAuthenticated, isMember, currentUser.id, updateCurrentUserRole, clearSession]);
 
   // Tab & File actions
   const openFile = useCallback((fileId) => {

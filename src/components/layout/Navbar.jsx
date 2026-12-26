@@ -25,7 +25,7 @@ export default function Navbar({
   onOpenInvite,
   onOpenComments
 }) {
-  const { currentUser, token, isMember, logout, roleBadge } = useAuth();
+  const { currentUser, isAuthenticated, isMember, logout, roleBadge } = useAuth();
   const {
     workspace,
     onlineCollaborators,
@@ -37,7 +37,7 @@ export default function Navbar({
   } = useWorkspace();
 
   const [isProfileOpen, setIsProfileOpen] = useState(false);
-  const canAccessWorkspace = Boolean(token && isMember);
+  const canAccessWorkspace = Boolean(isAuthenticated && isMember);
 
   return (
     <header className="h-14 bg-dark-800 border-b border-gray-800/80 px-4 flex items-center justify-between selection:bg-brand-500 z-30 relative">
@@ -169,7 +169,7 @@ export default function Navbar({
         )}
 
         {/* Real User Profile / Authentication Control */}
-        {token ? (
+        {isAuthenticated ? (
           <div className="relative">
             <button
               onClick={() => setIsProfileOpen(!isProfileOpen)}

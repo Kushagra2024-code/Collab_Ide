@@ -1,5 +1,5 @@
 import { API_URL } from '../config';
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { ROLES, hasPermission, ROLE_BADGES } from '../utils/rbacPermissions';
 
 const AuthContext = createContext();
@@ -14,148 +14,164 @@ const GUEST_USER = {
   initials: 'GD'
 };
 
-function readStoredUser() {
-  try {
-    const saved = localStorage.getItem('collab_user');
-    return saved ? JSON.parse(saved) : GUEST_USER;
-  } catch {
-    localStorage.removeItem('collab_user');
-    return GUEST_USER;
-  }
-}
-
 export function AuthProvider({ children }) {
-  const [token, setToken] = useState(() => localStorage.getItem('collab_token') || null);
-  const [currentUser, setCurrentUser] = useState(() => (
-    localStorage.getItem('collab_token') ? readStoredUser() : GUEST_USER
-  ));
-  const [isMember, setIsMember] = useState(() => (
-    localStorage.getItem('collab_token') ? Boolean(readStoredUser()?.isMember) : false
-  ));
-  const [isAuthChecking, setIsAuthChecking] = useState(() => Boolean(localStorage.getItem('collab_token')));
+  const [currentUser, setCurrentUser] = useState(GUEST_USER);
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [isMember, setIsMember] = useState(false);
+  const [isAuthChecking, setIsAuthChecking] = useState(true);
   const [authError, setAuthError] = useState(null);
+  const refreshPromiseRef = useRef(null);
 
   const clearSession = useCallback(() => {
     setCurrentUser(GUEST_USER);
-    setToken(null);
+    setIsAuthenticated(false);
     setIsMember(false);
-    localStorage.removeItem('collab_user');
-    localStorage.removeItem('collab_token');
+    // Remove any legacy tokens left from older builds
+    try {
+      localStorage.removeItem('collab_user');
+      localStorage.removeItem('collab_token');
+    } catch {
+      // ignore storage errors
+    }
   }, []);
 
+  const applyAuthenticatedUser = useCallback((user) => {
+    if (!user) {
+      clearSession();
+      return false;
+    }
+    const memberFlag = Boolean(user.isMember);
+    setCurrentUser({ ...user, isMember: memberFlag });
+    setIsAuthenticated(true);
+    setIsMember(memberFlag);
+    setAuthError(null);
+    return true;
+  }, [clearSession]);
+
+  const tryRefreshSession = useCallback(async () => {
+    if (refreshPromiseRef.current) return refreshPromiseRef.current;
+
+    const promise = (async () => {
+      try {
+        const res = await fetch(`${API_URL}/api/auth/refresh`, {
+          method: 'POST',
+          credentials: 'include'
+        });
+        if (!res.ok) return false;
+        const data = await res.json().catch(() => ({}));
+        if (data.user) {
+          return applyAuthenticatedUser(data.user);
+        }
+        return false;
+      } catch {
+        return false;
+      } finally {
+        refreshPromiseRef.current = null;
+      }
+    })();
+
+    refreshPromiseRef.current = promise;
+    return promise;
+  }, [applyAuthenticatedUser]);
+
   const logout = useCallback(async () => {
-    const activeToken = token;
     clearSession();
     setAuthError(null);
-    if (activeToken) {
-      try {
-        await fetch(`${API_URL}/api/auth/logout`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${activeToken}` }
-        });
-      } catch {
-        // Best-effort server revocation
-      }
-    }
-  }, [token, clearSession]);
-
-  // Verify token on mount or token change
-  useEffect(() => {
-    if (!token) {
-      setIsAuthChecking(false);
-      setIsMember(false);
-      return;
-    }
-
-    let cancelled = false;
-    setIsAuthChecking(true);
-    setAuthError(null);
-
-    fetch(`${API_URL}/api/auth/me`, {
-      headers: { Authorization: `Bearer ${token}` }
-    })
-      .then(async (res) => {
-        if (!res.ok) {
-          throw new Error(res.status === 401 || res.status === 403 ? 'Session expired' : 'Failed to verify session');
-        }
-        return res.json();
-      })
-      .then((data) => {
-        if (cancelled) return;
-        if (data.user) {
-          const memberFlag = Boolean(data.user.isMember);
-          const normalizedUser = { ...data.user, isMember: memberFlag };
-          setCurrentUser(normalizedUser);
-          setIsMember(memberFlag);
-          localStorage.setItem('collab_user', JSON.stringify(normalizedUser));
-        } else {
-          clearSession();
-        }
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        clearSession();
-        setAuthError(err.message || 'Unable to verify session');
-      })
-      .finally(() => {
-        if (!cancelled) setIsAuthChecking(false);
+    try {
+      await fetch(`${API_URL}/api/auth/logout`, {
+        method: 'POST',
+        credentials: 'include'
       });
+    } catch {
+      // Best-effort server revocation
+    }
+  }, [clearSession]);
+
+  // Verify HttpOnly cookie session on mount (with automatic refresh fallback)
+  useEffect(() => {
+    let cancelled = false;
+    // Purge legacy localStorage JWTs if present
+    try {
+      localStorage.removeItem('collab_token');
+      localStorage.removeItem('collab_user');
+    } catch {
+      // ignore
+    }
+
+    (async () => {
+      setIsAuthChecking(true);
+      try {
+        const res = await fetch(`${API_URL}/api/auth/me`, {
+          credentials: 'include'
+        });
+        if (cancelled) return;
+        if (res.ok) {
+          const data = await res.json().catch(() => ({}));
+          applyAuthenticatedUser(data.user);
+          return;
+        }
+        if (res.status === 401) {
+          const refreshed = await tryRefreshSession();
+          if (cancelled) return;
+          if (!refreshed) clearSession();
+          return;
+        }
+        clearSession();
+      } catch {
+        if (!cancelled) {
+          clearSession();
+          setAuthError('Unable to reach authentication server');
+        }
+      } finally {
+        if (!cancelled) setIsAuthChecking(false);
+      }
+    })();
 
     return () => {
       cancelled = true;
     };
-  }, [token, clearSession]);
+  }, [applyAuthenticatedUser, tryRefreshSession, clearSession]);
 
-  const loginSuccess = useCallback((user, jwtToken) => {
-    const memberFlag = Boolean(user?.isMember);
-    const normalizedUser = { ...user, isMember: memberFlag };
-    setCurrentUser(normalizedUser);
-    setToken(jwtToken);
-    setIsMember(memberFlag);
-    setAuthError(null);
+  const loginSuccess = useCallback((user) => {
+    applyAuthenticatedUser(user);
     setIsAuthChecking(false);
-    localStorage.setItem('collab_user', JSON.stringify(normalizedUser));
-    localStorage.setItem('collab_token', jwtToken);
-  }, []);
+  }, [applyAuthenticatedUser]);
 
   const markMemberStatus = useCallback((memberFlag) => {
     setIsMember(Boolean(memberFlag));
-    setCurrentUser((prev) => {
-      const updated = { ...prev, isMember: Boolean(memberFlag) };
-      localStorage.setItem('collab_user', JSON.stringify(updated));
-      return updated;
-    });
+    setCurrentUser((prev) => ({ ...prev, isMember: Boolean(memberFlag) }));
   }, []);
 
   const updateCurrentUserRole = useCallback((newRole) => {
-    setCurrentUser((prev) => {
-      if (!prev || prev.role === newRole) return prev;
-      const updated = { ...prev, role: newRole };
-      localStorage.setItem('collab_user', JSON.stringify(updated));
-      return updated;
-    });
+    setCurrentUser((prev) => (prev && prev.role !== newRole ? { ...prev, role: newRole } : prev));
   }, []);
 
   const can = useCallback((permission) => {
-    if (!token || !isMember) return false;
+    if (!isAuthenticated || !isMember) return false;
     return hasPermission(currentUser.role, permission);
-  }, [token, isMember, currentUser.role]);
+  }, [isAuthenticated, isMember, currentUser.role]);
 
-  const authFetch = useCallback((url, options = {}) => {
+  const authFetch = useCallback(async (url, options = {}) => {
     const headers = {
       'Content-Type': 'application/json',
       ...options.headers
     };
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(url, { ...options, headers, credentials: 'include' });
+    if (res.status !== 401) return res;
+
+    // Attempt one transparent refresh rotation on 401
+    const refreshed = await tryRefreshSession();
+    if (!refreshed) {
+      clearSession();
+      return res;
     }
-    return fetch(url, { ...options, headers });
-  }, [token]);
+    return fetch(url, { ...options, headers, credentials: 'include' });
+  }, [tryRefreshSession, clearSession]);
 
   return (
     <AuthContext.Provider value={{
       currentUser,
-      token,
+      isAuthenticated,
       isMember,
       isAuthChecking,
       authError,

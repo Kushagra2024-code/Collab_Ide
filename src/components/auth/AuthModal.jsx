@@ -31,11 +31,12 @@ export default function AuthModal({ isOpen, onClose }) {
       const res = await fetch(`${API_URL}/api/auth/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({ email, password })
       });
       const data = await res.json().catch(() => ({}));
-      if (res.ok && data.token && data.user) {
-        loginSuccess(data.user, data.token);
+      if (res.ok && data.user) {
+        loginSuccess(data.user);
         setPassword('');
         onClose();
       } else {
@@ -59,14 +60,15 @@ export default function AuthModal({ isOpen, onClose }) {
       const res = await fetch(`${API_URL}/api/auth/register`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify(payload)
       });
       const data = await res.json().catch(() => ({}));
-      if (res.ok && data.token && data.user) {
+      if (res.ok && data.user) {
         if (inviteCode.trim()) {
           try { sessionStorage.removeItem('pending_invite_code'); } catch {}
         }
-        loginSuccess(data.user, data.token);
+        loginSuccess(data.user);
         setPassword('');
         onClose();
       } else {
