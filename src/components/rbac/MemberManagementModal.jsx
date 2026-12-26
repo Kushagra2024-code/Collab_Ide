@@ -77,7 +77,10 @@ export default function MemberManagementModal() {
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
         setMembers((prev) => prev.filter((m) => (m.userId || m.id) !== targetId));
-        setWorkspaceNotice({ type: 'success', text: `Removed ${target.name} from workspace.` });
+        if (data.inviteCode) {
+          setWorkspace((prev) => (prev ? { ...prev, inviteCode: data.inviteCode } : prev));
+        }
+        setWorkspaceNotice({ type: 'success', text: `Removed ${target.name} and rotated the invite code.` });
       } else {
         setError(data.error || 'Failed to remove member');
       }

@@ -54,6 +54,7 @@ export function WorkspaceProvider({ children }) {
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
         if (data.workspace) setWorkspace(data.workspace);
+        if (data.user?.role) updateCurrentUserRole(data.user.role);
         markMemberStatus(true);
         setWorkspaceNotice({ type: 'success', text: 'Joined workspace via invite code.' });
         const cleanUrl = `${window.location.pathname}${window.location.hash}`;
@@ -64,7 +65,7 @@ export function WorkspaceProvider({ children }) {
     } catch {
       return { ok: false, error: 'Could not reach server to join workspace.' };
     }
-  }, [authFetch, markMemberStatus]);
+  }, [authFetch, markMemberStatus, updateCurrentUserRole]);
 
   // Process pending invite code after authenticating
   useEffect(() => {

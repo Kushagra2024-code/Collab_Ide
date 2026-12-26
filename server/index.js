@@ -517,6 +517,9 @@ app.post('/api/workspace/join', verifyJwt, validate(joinWorkspaceSchema), (req, 
   }
 
   if (!isWorkspaceMember(user.id)) {
+    if (user.role !== 'owner') {
+      user.role = 'viewer';
+    }
     db.workspace.members.push({ userId: user.id, role: user.role, joinedAt: new Date().toISOString() });
     persist();
     logActivity(user.id, user.name, user.role, 'INVITE_JOIN', `${user.name} joined workspace via invite code`);
@@ -524,7 +527,12 @@ app.post('/api/workspace/join', verifyJwt, validate(joinWorkspaceSchema), (req, 
   }
 
   const canSeeInvite = hasPermission(user.role, PERMISSIONS.MANAGE_MEMBERS);
-  return res.json({ success: true, isMember: true, workspace: serializeWorkspace({ includeInviteCode: canSeeInvite }) });
+  return res.json({
+    success: true,
+    isMember: true,
+    user: { ...sanitizeUser(user), isMember: true },
+    workspace: serializeWorkspace({ includeInviteCode: canSeeInvite })
+  });
 });
 
 app.post(
@@ -617,14 +625,17 @@ app.delete(
     }
 
     db.workspace.members.splice(memberIndex, 1);
+    targetUser.role = 'viewer';
     targetUser.tokenVersion = (targetUser.tokenVersion || 0) + 1;
+    // Rotate invite code on removal so the removed user cannot immediately re-join with a cached link
+    db.workspace.inviteCode = generateInviteCode();
     persist();
 
     disconnectUserSockets(targetUser.id, 'removed');
-    logActivity(requester.id, requester.name, requester.role, 'MEMBER_REMOVED', `Removed ${targetUser.name} from workspace`);
+    logActivity(requester.id, requester.name, requester.role, 'MEMBER_REMOVED', `Removed ${targetUser.name} from workspace and rotated invite code`);
     broadcastPresence();
     broadcastWorkspaceUpdate();
-    return res.json({ success: true, removedUserId: targetUser.id });
+    return res.json({ success: true, removedUserId: targetUser.id, inviteCode: db.workspace.inviteCode });
   }
 );
 
