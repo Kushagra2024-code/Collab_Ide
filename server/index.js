@@ -7,12 +7,14 @@ import cors from 'cors';
 import helmet from 'helmet';
 import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
 import jwt from 'jsonwebtoken';
+import pinoHttp from 'pino-http';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
-import { loadDb, saveDb, generateInviteCode } from './db.js';
-import { runInSandbox, getSupportedLanguages } from './sandbox.js';
+import logger from './logger.js';
+import { loadDb, saveDb, generateInviteCode, getDbStatus } from './db.js';
+import { runInSandbox, getSupportedLanguages, getActiveExecutions } from './sandbox.js';
 import { generateCompletion, getAiProvider } from './ai.js';
 import {
   PERMISSIONS,
@@ -43,13 +45,14 @@ const DIST_DIR = path.resolve(__dirname, '..', 'dist');
 // Fail fast if JWT_SECRET is missing or weak
 const JWT_SECRET = process.env.JWT_SECRET;
 if (!JWT_SECRET || Buffer.byteLength(JWT_SECRET, 'utf8') < 32) {
-  console.error('FATAL: JWT_SECRET environment variable must be set and at least 32 bytes long.');
+  logger.fatal('JWT_SECRET environment variable must be set and at least 32 bytes long.');
   process.exit(1);
 }
 
 const IS_PROD = process.env.NODE_ENV === 'production';
 const MAX_ACTIVITY_ENTRIES = 500;
 const MAX_VERSIONS_PER_FILE = 100;
+let isShuttingDown = false;
 
 // Strict CORS allowlist
 const rawOrigins = process.env.ALLOWED_ORIGINS || process.env.CORS_ORIGINS || '';
@@ -67,6 +70,17 @@ function corsOriginCheck(origin, callback) {
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
+app.use(pinoHttp({
+  logger,
+  autoLogging: {
+    ignore: (req) => req.url === '/api/health' || req.url === '/api/ready'
+  },
+  customLogLevel: (req, res, err) => {
+    if (res.statusCode >= 500 || err) return 'error';
+    if (res.statusCode >= 400) return 'warn';
+    return 'info';
+  }
+}));
 app.use(helmet({
   contentSecurityPolicy: {
     directives: {
@@ -385,6 +399,27 @@ app.get('/api/health', (req, res) => {
     timestamp: new Date().toISOString(),
     sandboxLanguages: getSupportedLanguages(),
     aiConfigured: Boolean(getAiProvider())
+  });
+});
+
+app.get('/api/ready', (req, res) => {
+  if (isShuttingDown) {
+    return res.status(503).json({
+      status: 'shutting_down',
+      timestamp: new Date().toISOString()
+    });
+  }
+
+  const dbStatus = getDbStatus();
+  const ready = dbStatus.ok;
+  return res.status(ready ? 200 : 503).json({
+    status: ready ? 'ready' : 'not_ready',
+    uptimeSec: Math.floor(process.uptime()),
+    db: dbStatus,
+    activeExecutions: getActiveExecutions(),
+    sandboxLanguages: getSupportedLanguages(),
+    aiConfigured: Boolean(getAiProvider()),
+    timestamp: new Date().toISOString()
   });
 });
 
@@ -1185,7 +1220,7 @@ app.use((err, req, res, next) => {
   if (err && err.type === 'entity.parse.failed') {
     return res.status(400).json({ error: 'Malformed JSON payload' });
   }
-  console.error('Unhandled server error:', err);
+  logger.error({ err, method: req.method, path: req.path }, 'Unhandled server error');
   res.status(500).json({ error: IS_PROD ? 'Internal server error' : (err?.message || 'Internal server error') });
 });
 
@@ -1330,7 +1365,8 @@ io.on('connection', (socket) => {
 
 // Graceful shutdown
 function shutdown(signal) {
-  console.log(`\nReceived ${signal}, flushing DB and shutting down gracefully...`);
+  isShuttingDown = true;
+  logger.info({ signal }, 'Flushing DB and shutting down gracefully');
   if (persistTimer) {
     clearTimeout(persistTimer);
     persistTimer = null;
@@ -1349,8 +1385,10 @@ process.on('SIGINT', () => shutdown('SIGINT'));
 
 const PORT = Number(process.env.PORT) || 5000;
 server.listen(PORT, () => {
-  console.log(`\n🚀 Collab IDE hardened server running at http://localhost:${PORT}`);
-  console.log(`   CORS origins: ${ALLOWED_ORIGINS.length > 0 ? ALLOWED_ORIGINS.join(', ') : '(none configured)'}`);
-  console.log(`   Docker sandbox: ${String(process.env.SANDBOX_DOCKER ?? 'true')}`);
-  console.log(`   AI provider: ${getAiProvider()?.provider || 'unconfigured (503)'}`);
+  logger.info({
+    port: PORT,
+    allowedOrigins: ALLOWED_ORIGINS,
+    sandboxDocker: String(process.env.SANDBOX_DOCKER ?? 'true'),
+    aiProvider: getAiProvider()?.provider || null
+  }, 'Collab IDE server listening');
 });

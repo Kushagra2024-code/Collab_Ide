@@ -2,10 +2,13 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
+import logger from './logger.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const DATA_DIR = path.join(__dirname, 'data');
+const DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'collab_ide.json');
 
 // Ensure data directory exists
@@ -68,7 +71,18 @@ export function createDefaultDb() {
   };
 }
 
-export { generateInviteCode };
+export { generateInviteCode, DATA_DIR, DB_FILE };
+
+export function getDbStatus() {
+  try {
+    fs.accessSync(DATA_DIR, fs.constants.R_OK | fs.constants.W_OK);
+    const exists = fs.existsSync(DB_FILE);
+    return { ok: true, backend: 'json-atomic', fileExists: exists };
+  } catch (err) {
+    logger.error({ err }, 'Database storage readiness check failed');
+    return { ok: false, backend: 'json-atomic', error: err.message };
+  }
+}
 
 export function loadDb() {
   try {
@@ -94,7 +108,7 @@ export function loadDb() {
     }
     return parsed;
   } catch (err) {
-    console.error('Error loading DB file:', err);
+    logger.error({ err, dbFile: DB_FILE }, 'Error loading DB file');
     throw new Error(`Failed to load database file at ${DB_FILE}: ${err.message}`);
   }
 }
@@ -110,6 +124,6 @@ export function saveDb(dbData) {
     } catch (_) {
       // ignore cleanup error
     }
-    console.error('Error saving DB file atomically:', err);
+    logger.error({ err, dbFile: DB_FILE }, 'Error saving DB file atomically');
   }
 }
